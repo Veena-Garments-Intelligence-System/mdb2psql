@@ -228,6 +228,31 @@ class SyncScheduler:
                     db.commit()
                 logger.debug("Released MDB lock", instance_id=self.instance_id)
 
+    def _wait_with_heartbeat(self, total_seconds: float) -> None:
+        """
+        Sleep for `total_seconds` (or until stop is requested), triggering a backend
+        heartbeat every `HEARTBEAT_INTERVAL_SECONDS` only during this cooldown period.
+        """
+        if total_seconds <= 0:
+            return
+
+        from src.mdb_sync.utils.heartbeat import send_heartbeat
+
+        heartbeat_interval = settings.HEARTBEAT_INTERVAL_SECONDS
+        deadline = time.monotonic() + total_seconds
+
+        while not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+            wait_chunk = min(remaining, heartbeat_interval) if heartbeat_interval > 0 else remaining
+            if self._stop_event.wait(wait_chunk):
+                break
+
+            if heartbeat_interval > 0 and (deadline - time.monotonic()) > 0:
+                send_heartbeat()
+
     def start(self):
         logger.info("Scheduler Started")
         
@@ -242,14 +267,14 @@ class SyncScheduler:
                 # A. Circuit Breaker Check
                 if not postgres_breaker.is_available():
                     logger.warning("PostgreSQL circuit breaker is OPEN. Sync operations paused.")
-                    self._stop_event.wait(settings.LOOP_RETRY_MIN_BACKOFF)
+                    self._wait_with_heartbeat(settings.LOOP_RETRY_MIN_BACKOFF)
                     continue
 
                 # B. MDB File Integrity Checks
                 from src.mdb_sync.utils.mdb_check import verify_mdb_integrity
                 if not verify_mdb_integrity():
                     logger.warning("MDB file integrity check failed. Sync cycle skipped.")
-                    self._stop_event.wait(settings.LOOP_RETRY_MIN_BACKOFF)
+                    self._wait_with_heartbeat(settings.LOOP_RETRY_MIN_BACKOFF)
                     continue
 
                 self.run_once()
@@ -276,7 +301,7 @@ class SyncScheduler:
                 sleep_time = backoff + jitter
                 logger.info(f"Sync loop cooling down for {sleep_time:.2f} seconds...")
                 
-                self._stop_event.wait(sleep_time)
+                self._wait_with_heartbeat(sleep_time)
                 # Keep backoff within the 60-90s range as requested
                 backoff = min(max_backoff, backoff * 1.1)
                 continue
@@ -285,4 +310,4 @@ class SyncScheduler:
                 break
                 
             logger.debug("Sleeping", seconds=self.interval)
-            self._stop_event.wait(self.interval)
+            self._wait_with_heartbeat(self.interval)

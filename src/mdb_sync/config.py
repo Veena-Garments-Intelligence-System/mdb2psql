@@ -79,6 +79,12 @@ class Settings(BaseSettings):
     SLACK_WEBHOOK_URL: str | None = None
     WEBHOOK_URL: str | None = None
 
+    # Heartbeat configurations (keeps external backend alive during sync cooldown)
+    HEARTBEAT_BASE_URL: str = "https://vgis-backend-gdfa.onrender.com"  # Hardcode your backend base URL here (e.g. "https://example.com")
+    HEARTBEAT_ENDPOINT: str = "/api/v1/health"
+    HEARTBEAT_INTERVAL_SECONDS: int = 45
+    HEARTBEAT_TIMEOUT_SECONDS: float = 10.0
+
     # Logging
     LOG_LEVEL: str = "info"
     LOG_FORMAT: str = "auto"  # "auto", "json", or "console"

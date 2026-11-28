@@ -5,7 +5,7 @@ from src.mdb_sync.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-def send_alert(alert_type: str, title: str, message: str, metadata: dict = None) -> bool:
+def send_alert(alert_type: str, title: str, message: str, metadata: dict | None = None) -> bool:
     """
     Dispatches alerts to configured channels (Slack, Webhook).
     Does not raise exceptions on delivery failures to keep the sync platform running.

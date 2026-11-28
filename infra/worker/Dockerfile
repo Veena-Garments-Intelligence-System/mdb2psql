@@ -18,8 +18,9 @@ WORKDIR /app
 # Copy dependency files
 COPY pyproject.toml uv.lock ./
 
-# Install dependencies
-RUN uv sync --frozen --no-cache
+# Install production dependencies with extended HTTP timeout for slow networks
+ENV UV_HTTP_TIMEOUT=300
+RUN uv sync --frozen --no-cache --no-dev
 
 # Copy source code
 COPY src ./src
@@ -32,4 +33,4 @@ ENV PYTHONPATH=.
 ENV IS_DOCKER=true
 
 # Run the application
-CMD ["uv", "run", "python", "-m", "src.mdb_sync.main"]
+CMD ["uv", "run", "--no-dev", "python", "-m", "src.mdb_sync.main"]

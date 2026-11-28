@@ -1,210 +1,112 @@
-import time
 import random
-import socket
 import threading
+import time
 from urllib.parse import urlparse
 from sqlalchemy import create_engine, select
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 from src.mdb_sync.config import settings
 from src.mdb_sync.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-# Configured SQLAlchemy engine with hardened pool parameters
-engine = create_engine(
-    settings.postgres_url,
-    pool_size=settings.DB_POOL_SIZE,
-    max_overflow=settings.DB_MAX_OVERFLOW,
-    pool_recycle=settings.DB_POOL_RECYCLE,
-    pool_timeout=settings.DB_POOL_TIMEOUT,
-    pool_pre_ping=True
-)
 
+def _build_engine() -> Engine:
+    pg_options = (
+        f"-c statement_timeout={settings.DB_STATEMENT_TIMEOUT_MS} "
+        f"-c lock_timeout={settings.DB_LOCK_TIMEOUT_MS}"
+    )
+    return create_engine(
+        settings.postgres_url,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_recycle=settings.DB_POOL_RECYCLE,
+        pool_timeout=settings.DB_POOL_TIMEOUT,
+        pool_pre_ping=True,
+        connect_args={
+            "connect_timeout": settings.DB_CONNECT_TIMEOUT,
+            "options": pg_options,
+        },
+    )
+
+
+engine: Engine = _build_engine()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
 recreate_lock = threading.Lock()
 
-def recreate_db_engine():
-    """
-    Centralized database connection pool manager.
-    Disposes of the existing engine and recreates it to automatically recover
-    from bad session states or persistent pool corruption.
-    Protected by a lock to ensure thread-safety.
-    """
-    global engine, SessionLocal
+
+def get_engine() -> Engine:
+    """Returns the currently active SQLAlchemy Engine instance."""
+    return engine
+
+
+def dispose_engine() -> None:
+    """Disposes the active SQLAlchemy connection pool safely."""
+    with recreate_lock:
+        engine.dispose()
+
+
+def recreate_db_engine() -> Engine:
+    """Disposes and recreates the PostgreSQL engine cleanly under lock."""
+    global engine
     with recreate_lock:
         logger.info("recreating_database_engine")
         try:
             engine.dispose()
         except Exception as e:
             logger.warning("failed_to_dispose_engine", error=str(e))
-            
-        engine = create_engine(
-            settings.postgres_url,
-            pool_size=settings.DB_POOL_SIZE,
-            max_overflow=settings.DB_MAX_OVERFLOW,
-            pool_recycle=settings.DB_POOL_RECYCLE,
-            pool_timeout=settings.DB_POOL_TIMEOUT,
-            pool_pre_ping=True
-        )
+
+        engine = _build_engine()
         SessionLocal.configure(bind=engine)
         logger.info("database_engine_recreated")
+        return engine
 
-def log_postgres_connection_failure(e: Exception, retry_in_seconds: float, attempt: int):
-    """Logs database connectivity failures in a structured JSON format (Requirement 7)."""
-    try:
-        parsed = urlparse(settings.postgres_url)
-        host = parsed.hostname or "unknown"
-        database = parsed.path.lstrip('/') or "unknown"
-    except Exception:
-        host = "unknown"
-        database = "unknown"
-        
-    # Only log as ERROR if it's not a common connection issue or if we've tried many times
-    # For transient retries, keep it as WARNING or DEBUG to stay "clean"
-    log_func = logger.warning if attempt < 10 else logger.error
-    
-    log_func(
-        "postgres_connection_failed",
-        host=host,
-        database=database,
-        attempt=attempt,
-        exception_type=type(e).__name__,
-        error_message=str(e).split('\n')[0],
-        retry_in_seconds=round(retry_in_seconds)
-    )
 
-# Global state to track last diagnostic status to prevent log spamming
-_last_diagnostics = {
-    "internet": True,
-    "dns": True,
-    "host_reachable": True
-}
-
-def check_and_log_connectivity_diagnostics(retry_in_seconds: float) -> dict:
-    """
-    Validates DNS resolution, internet reachability, and postgres host port reachability.
-    Only logs if the status has changed from the previous check to keep logs clean.
-    """
-    global _last_diagnostics
-    diagnostics = {
-        "internet": False,
-        "dns": False,
-        "host_reachable": False,
-        "db_connected": False
-    }
-    
-    # 1. DNS Resolution of public domain
-    try:
-        socket.gethostbyname("one.one.one.one")
-        diagnostics["dns"] = True
-    except socket.gaierror:
-        pass
-        
-    # 2. Internet Reachability (Cloudflare public DNS port 53)
-    try:
-        socket.create_connection(("1.1.1.1", 53), timeout=3)
-        diagnostics["internet"] = True
-    except Exception:
-        pass
-        
-    # 3. PostgreSQL Host reachability
-    try:
-        parsed_url = urlparse(settings.postgres_url)
-        host = parsed_url.hostname
-        port = parsed_url.port or 5432
-        
-        if host:
-            # Check host name DNS
-            try:
-                socket.gethostbyname(host)
-            except socket.gaierror:
-                pass
-                
-            # Check port tcp connection
-            socket.create_connection((host, port), timeout=3)
-            diagnostics["host_reachable"] = True
-    except Exception:
-        pass
-        
-    # Check for state changes
-    has_changed = (
-        diagnostics["internet"] != _last_diagnostics["internet"] or
-        diagnostics["dns"] != _last_diagnostics["dns"] or
-        diagnostics["host_reachable"] != _last_diagnostics["host_reachable"]
-    )
-    
-    if has_changed:
-        internet_status = "OK" if diagnostics["internet"] else "FAILED"
-        dns_status = "OK" if diagnostics["dns"] else "FAILED"
-        host_status = "OK" if diagnostics["host_reachable"] else "FAILED"
-        
-        logger.info(
-            "connectivity_state_changed",
-            internet_status=internet_status,
-            dns_status=dns_status,
-            postgres_host_reachable=host_status
-        )
-        _last_diagnostics = {
-            "internet": diagnostics["internet"],
-            "dns": diagnostics["dns"],
-            "host_reachable": diagnostics["host_reachable"]
-        }
-    
-    return diagnostics
-
-def init_db():
-    """Verifies database connectivity with startup resilience (Requirement 1 & 12)."""
+def init_db() -> None:
+    """Verifies database connectivity with bounded exponential backoff."""
     retry_count = 0
     start_time = time.time()
-    
+
     retry_limit = settings.DB_STARTUP_RETRY_LIMIT
     backoff_min = settings.DB_STARTUP_MIN_BACKOFF
     backoff_max = settings.DB_STARTUP_MAX_BACKOFF
     backoff_factor = settings.DB_STARTUP_BACKOFF_FACTOR
-    
-    logger.info("Starting database connection verification...")
-    
+
+    parsed = urlparse(settings.postgres_url)
+    host = parsed.hostname or "unknown"
+    database = parsed.path.lstrip("/") or "unknown"
+
+    logger.info("Starting database connection verification", host=host, database=database)
+
     while True:
-        # Determine backoff sleep time for this attempt
-        backoff = min(backoff_max, backoff_min * (backoff_factor ** retry_count))
-        jitter = random.uniform(0, 0.5 * backoff)
-        sleep_time = backoff + jitter
-        
-        # Check diagnostics
-        check_and_log_connectivity_diagnostics(sleep_time)
-        
         try:
-            # Try to connect and execute a test query
-            with engine.connect() as conn:
+            with get_engine().connect() as conn:
                 conn.execute(select(1))
-            
-            logger.info("Internet Status: OK")
-            logger.info("DNS Resolution: OK")
-            logger.info("PostgreSQL Reachable: OK")
-            logger.info("Connection Established")
-            break
+            logger.info("PostgreSQL connection established", host=host, database=database)
+            return
         except Exception as e:
             retry_count += 1
             elapsed = time.time() - start_time
-            
-            # Log structured failure
-            log_postgres_connection_failure(e, sleep_time, retry_count)
-            
+            backoff = min(backoff_max, backoff_min * (backoff_factor ** max(0, retry_count - 1)))
+            sleep_time = backoff + random.uniform(0, 0.25 * backoff)
+
+            log_fn = logger.warning if retry_count < 10 else logger.error
+            log_fn(
+                "postgres_connection_failed",
+                host=host,
+                database=database,
+                attempt=retry_count,
+                exception_type=type(e).__name__,
+                error_message=str(e).split("\n")[0],
+                retry_in_seconds=round(sleep_time, 1),
+            )
+
             if retry_limit is not None and retry_count >= retry_limit:
                 logger.critical(
-                    "Database startup connection retry limit reached. Exiting.",
+                    "Database startup connection retry limit reached",
                     retry_limit=retry_limit,
-                    elapsed_seconds=round(elapsed)
+                    elapsed_seconds=round(elapsed, 1),
                 )
-                raise e
-                
-            logger.info(f"Retrying in {round(sleep_time)} seconds... Attempt {retry_count}")
-            time.sleep(sleep_time)
+                raise
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+            time.sleep(sleep_time)

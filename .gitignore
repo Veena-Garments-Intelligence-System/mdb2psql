@@ -5,6 +5,7 @@ build/
 dist/
 wheels/
 data/
+identity/
 *.egg-info
 
 # Virtual environments

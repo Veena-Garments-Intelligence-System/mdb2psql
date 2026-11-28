@@ -6,9 +6,14 @@ services:
     container_name: mdb_sync_worker
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
     volumes:
       - ./data:/app/data
       - ./.env:/app/.env
+      - ./identity:/var/lib/mdb_rep
+    environment:
+      - NODE_IDENTITY_PATH=/var/lib/mdb_rep/identity.json
     networks:
       - db_network
     restart: always

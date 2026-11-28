@@ -12,7 +12,6 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from src.mdb_sync.config import settings
-from src.mdb_sync.infrastructure.postgres.models import Base
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -26,8 +25,8 @@ if config.config_file_name is not None:
 # Override the database URL dynamically from project settings
 config.set_main_option("sqlalchemy.url", settings.postgres_url)
 
-# Add your model's MetaData object here for 'autogenerate' support
-target_metadata = Base.metadata
+# Mirror tables and _mdb_rep control-plane tables are self-bootstrapped dynamically
+target_metadata = None
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:

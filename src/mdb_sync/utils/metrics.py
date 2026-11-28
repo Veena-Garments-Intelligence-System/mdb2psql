@@ -1,61 +1,47 @@
 from prometheus_client import Counter, Gauge, Histogram
-from src.mdb_sync.infrastructure.postgres.database import engine
+from sqlalchemy.pool import QueuePool
+from src.mdb_sync.infrastructure.postgres.database import get_engine
 
-SYNC_ROWS = Counter(
-    "sync_rows_total",
-    "Total number of processed and synchronized rows",
-    ["table", "mode", "status"]
+REPLICATOR_FENCING_OK = Gauge(
+    "replicator_fencing_ok",
+    "1 if cross-node fencing check passed, 0 otherwise",
 )
 
-SYNC_ERRORS = Counter(
-    "sync_errors_total",
-    "Total number of sync row or batch failures",
-    ["table", "mode", "error_type"]
+REPLICATOR_TABLES_SYNCED = Gauge(
+    "replicator_tables_synced",
+    "Number of tables synchronized in the latest replication cycle",
 )
 
-SYNC_DURATION = Histogram(
-    "sync_duration_seconds",
-    "Time spent in a sync operation (seconds)",
-    ["table", "mode"]
+REPLICATOR_ROWS_CHANGED_TOTAL = Counter(
+    "replicator_rows_changed_total",
+    "Total number of rows replicated into PostgreSQL public schema",
+    ["table", "operation"],
 )
 
-SYNC_LAG = Gauge(
-    "sync_lag_minutes",
-    "Synchronization delay in minutes comparing source and target timestamps",
-    ["table"]
+REPLICATOR_LAST_SYNC_LAG_SECONDS = Gauge(
+    "replicator_last_sync_lag_seconds",
+    "Seconds elapsed since the latest MDB modification or successful sync cycle",
 )
 
-POSTGRES_LATENCY = Histogram(
-    "postgres_latency_ms",
-    "PostgreSQL query/upsert latency in milliseconds",
-    ["operation"]
+REPLICATION_CYCLE_DURATION = Histogram(
+    "replicator_cycle_duration_seconds",
+    "Duration of end-to-end MDB replication cycles in seconds",
 )
-
-MDB_LATENCY = Histogram(
-    "mdb_latency_ms",
-    "MDB read latency in milliseconds",
-    ["operation"]
-)
-
-RECONCILIATION_DURATION = Histogram(
-    "reconcile_duration_seconds",
-    "Time spent in reconciliation cycles",
-    ["table"]
-)
-
 
 POOL_SIZE = Gauge("connection_pool_size", "SQLAlchemy connection pool configured size")
 POOL_CHECKED_OUT = Gauge("connection_pool_checked_out", "SQLAlchemy connection pool checked out connections")
 POOL_CHECKED_IN = Gauge("connection_pool_checked_in", "SQLAlchemy connection pool checked in connections")
 POOL_OVERFLOW = Gauge("connection_pool_overflow", "SQLAlchemy connection pool overflow connections")
 
-def update_pool_metrics():
-    """Updates SQLAlchemy connection pool usage gauges."""
+
+def update_pool_metrics() -> None:
+    """Updates SQLAlchemy connection pool usage gauges from the active engine."""
     try:
-        POOL_SIZE.set(engine.pool.size())
-        POOL_CHECKED_OUT.set(engine.pool.checkedout())
-        POOL_CHECKED_IN.set(engine.pool.checkedin())
-        if hasattr(engine.pool, "overflow"):
-            POOL_OVERFLOW.set(engine.pool.overflow())
+        pool = get_engine().pool
+        if isinstance(pool, QueuePool):
+            POOL_SIZE.set(pool.size())
+            POOL_CHECKED_OUT.set(pool.checkedout())
+            POOL_CHECKED_IN.set(pool.checkedin())
+            POOL_OVERFLOW.set(pool.overflow())
     except Exception:
         pass

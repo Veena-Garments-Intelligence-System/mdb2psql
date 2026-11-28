@@ -1,0 +1,675 @@
+from datetime import datetime
+from decimal import Decimal
+import json
+import os
+import struct
+import time
+from unittest.mock import MagicMock, patch
+
+import pyodbc
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+
+from src.mdb_sync import main as main_module
+from src.mdb_sync.config import settings
+from src.mdb_sync.core.fencing import EX_CONFIG, FencingViolationError, NodeFencingManager
+from src.mdb_sync.core.introspector import introspect_mdb, map_access_type_to_pg
+from src.mdb_sync.core.replicator import compute_multiset_hash, compute_row_hash
+from src.mdb_sync.infrastructure.postgres import database as db_module
+from src.mdb_sync.scheduler.sync_scheduler import (
+    SyncScheduler,
+    _safe_odbc_timestamp_converter,
+    default_open_mdb_readonly,
+)
+from src.mdb_sync.utils.health import HealthAndMetricsHandler, start_health_server
+from src.mdb_sync.utils.metrics import REPLICATOR_FENCING_OK
+from tests.conftest import FakeMDBConnection
+
+
+def _build_sample_mdb(simulate_mdbtools: bool = False) -> FakeMDBConnection:
+    mdb = FakeMDBConnection(simulate_mdbtools=simulate_mdbtools)
+
+    # System table that MUST be excluded
+    mdb.register_table(
+        "MSysObjects",
+        [("Id", "LONG", False), ("Name", "VARCHAR", True)],
+        ["Id"],
+        'CREATE TABLE "MSysObjects" ("Id" INTEGER PRIMARY KEY, "Name" TEXT)',
+    )
+    mdb.exec_write('INSERT INTO "MSysObjects" VALUES (1, \'internal\')')
+
+    # Keyed table with exact Access casing/typos and all major types
+    mdb.register_table(
+        "BILL_MASTER",
+        [
+            ("Bill_ID", "COUNTER", False),
+            ("Customer_Name", "VARCHAR", True),
+            ("Fright", "CURRENCY", True),
+            ("Rate", "DOUBLE", True),
+            ("Short_Code", "SHORT", True),
+            ("BILL_DATE", "DATETIME", True),
+            ("is_Ok", "BIT", True),
+            ("Raw_Blob", "LONGBINARY", True),
+        ],
+        ["Bill_ID"],
+        """
+        CREATE TABLE "BILL_MASTER" (
+            "Bill_ID" INTEGER PRIMARY KEY,
+            "Customer_Name" TEXT,
+            "Fright" TEXT,
+            "Rate" REAL,
+            "Short_Code" INTEGER,
+            "BILL_DATE" TEXT,
+            "is_Ok" INTEGER,
+            "Raw_Blob" BLOB
+        )
+        """,
+    )
+    mdb.exec_write(
+        'INSERT INTO "BILL_MASTER" VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        (1, "  Acme Corp  ", "150.2500", 12.5, 7, "2026-11-01T10:30:00", 1, b"\x01\x02\x03"),
+    )
+    mdb.exec_write(
+        'INSERT INTO "BILL_MASTER" VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        (2, "beta traders", "0.0000", 3.25, 0, "2026-11-02T00:00:00", 0, None),
+    )
+
+    # Keyless table allowing exact duplicate rows
+    mdb.register_table(
+        "Bill_Detail",
+        [
+            ("Bill_ID", "LONG", True),
+            ("LR_Id", "LONG", True),
+            ("Item_Name", "LONGCHAR", True),
+            ("Qty", "DECIMAL", True),
+        ],
+        [],
+        """
+        CREATE TABLE "Bill_Detail" (
+            "Bill_ID" INTEGER,
+            "LR_Id" INTEGER,
+            "Item_Name" TEXT,
+            "Qty" TEXT
+        )
+        """,
+    )
+    mdb.exec_write('INSERT INTO "Bill_Detail" VALUES (?, ?, ?, ?)', (1, 10, "Widget A", "5.0000"))
+    mdb.exec_write('INSERT INTO "Bill_Detail" VALUES (?, ?, ?, ?)', (1, 10, "Widget A", "5.0000"))
+    mdb.exec_write('INSERT INTO "Bill_Detail" VALUES (?, ?, ?, ?)', (2, 20, "Gadget B", "2.5000"))
+
+    # Composite PK table
+    mdb.register_table(
+        "Composite_Items",
+        [
+            ("LR_Id", "LONG", False),
+            ("Bill_ID", "LONG", False),
+            ("Note", "VARCHAR", True),
+        ],
+        ["LR_Id", "Bill_ID"],
+        """
+        CREATE TABLE "Composite_Items" (
+            "LR_Id" INTEGER,
+            "Bill_ID" INTEGER,
+            "Note" TEXT,
+            PRIMARY KEY ("LR_Id", "Bill_ID")
+        )
+        """,
+    )
+    mdb.exec_write('INSERT INTO "Composite_Items" VALUES (10, 1, \'first\')')
+    return mdb
+
+
+def _touch_mdb_file(path: str, payload: bytes) -> None:
+    with open(path, "wb") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    # Ensure st_mtime_ns advances distinctly even on coarse filesystems
+    st = os.stat(path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+
+def test_lossless_access_to_postgres_type_mapping():
+    assert map_access_type_to_pg("COUNTER") == "BIGINT"
+    assert map_access_type_to_pg("LONG") == "BIGINT"
+    assert map_access_type_to_pg("SHORT") == "INTEGER"
+    assert map_access_type_to_pg("BYTE") == "INTEGER"
+    assert map_access_type_to_pg("DOUBLE") == "DOUBLE PRECISION"
+    assert map_access_type_to_pg("SINGLE") == "DOUBLE PRECISION"
+    assert map_access_type_to_pg("CURRENCY") == "NUMERIC(19,4)"
+    assert map_access_type_to_pg("DECIMAL") == "NUMERIC(19,4)"
+    assert map_access_type_to_pg("DATETIME") == "TIMESTAMP WITHOUT TIME ZONE"
+    assert map_access_type_to_pg("BIT") == "BOOLEAN"
+    assert map_access_type_to_pg("VARCHAR") == "TEXT"
+    assert map_access_type_to_pg("LONGCHAR") == "TEXT"
+    assert map_access_type_to_pg("GUID") == "TEXT"
+    assert map_access_type_to_pg("BINARY") == "BYTEA"
+    assert map_access_type_to_pg("LONGBINARY") == "BYTEA"
+
+
+def test_empty_db_bootstrap(pg_test_db, tmp_path):
+    """Test 1: Cold start creates _mdb_rep and exact-cased public tables matching Access schema and data."""
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"mdb-v1")
+    identity_file = tmp_path / "node_a" / "identity.json"
+
+    fake_mdb = _build_sample_mdb()
+    fencing = NodeFencingManager(pg_engine, str(identity_file), "node-a", lease_ttl_seconds=60)
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        results = scheduler.run_once(force=True)
+
+    assert len(results) == 3
+
+    with pg_engine.connect() as conn:
+        # Verify _mdb_rep control-plane tables exist
+        rep_tables = {
+            r[0]
+            for r in conn.execute(
+                text(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = '_mdb_rep'"
+                )
+            )
+        }
+        assert rep_tables == {"node_identity", "table_state", "row_hashes"}
+
+        # Verify MSysObjects excluded and exact case-sensitive table names in public
+        pub_tables = {
+            r[0]
+            for r in conn.execute(
+                text(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+                )
+            )
+        }
+        assert pub_tables == {"BILL_MASTER", "Bill_Detail", "Composite_Items"}
+
+        # Verify exact column names, types, and ZERO synthetic metadata columns
+        cols = conn.execute(
+            text(
+                "SELECT column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'BILL_MASTER' "
+                "ORDER BY ordinal_position"
+            )
+        ).fetchall()
+        assert cols == [
+            ("Bill_ID", "bigint"),
+            ("Customer_Name", "text"),
+            ("Fright", "numeric"),
+            ("Rate", "double precision"),
+            ("Short_Code", "integer"),
+            ("BILL_DATE", "timestamp without time zone"),
+            ("is_Ok", "boolean"),
+            ("Raw_Blob", "bytea"),
+        ]
+        for col_name, _ in cols:
+            assert not col_name.startswith("_rep_")
+            assert not col_name.startswith("raw_")
+            assert col_name not in ("is_processed", "checksum")
+
+        # Verify exact unmodified raw data (including leading/trailing spaces & mixed case)
+        bill_rows = [
+            (*r[:-1], bytes(r[-1]) if r[-1] is not None else None)
+            for r in conn.execute(
+                text(
+                    'SELECT "Bill_ID", "Customer_Name", "Fright", "Rate", "Short_Code", "BILL_DATE", "is_Ok", "Raw_Blob" '
+                    'FROM public."BILL_MASTER" ORDER BY "Bill_ID"'
+                )
+            ).fetchall()
+        ]
+        assert bill_rows == [
+            (
+                1,
+                "  Acme Corp  ",
+                Decimal("150.2500"),
+                12.5,
+                7,
+                datetime(2026, 11, 1, 10, 30, 0),
+                True,
+                b"\x01\x02\x03",
+            ),
+            (
+                2,
+                "beta traders",
+                Decimal("0.0000"),
+                3.25,
+                0,
+                datetime(2026, 11, 2, 0, 0, 0),
+                False,
+                None,
+            ),
+        ]
+
+        # Verify keyless table preserved exact duplicate rows
+        detail_rows = conn.execute(
+            text('SELECT "Bill_ID", "LR_Id", "Item_Name", "Qty" FROM public."Bill_Detail"')
+        ).fetchall()
+        assert len(detail_rows) == 3
+        assert detail_rows.count((1, 10, "Widget A", Decimal("5.0000"))) == 2
+
+
+def test_cross_node_fencing_exit_78(pg_test_db, tmp_path):
+    """Test 2: Starting Node B against Node A's Postgres DB exits with 78 and leaves Node A's data untouched."""
+    pg_engine, test_db_url = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"mdb-node-a")
+    identity_a_path = tmp_path / "node_a" / "identity.json"
+    identity_b_path = tmp_path / "node_b" / "identity.json"
+
+    fake_mdb_a = _build_sample_mdb()
+    fencing_a = NodeFencingManager(pg_engine, str(identity_a_path), "node-a", lease_ttl_seconds=60)
+    scheduler_a = SyncScheduler(
+        fencing_manager=fencing_a,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb_a,
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        scheduler_a.run_once(force=True)
+
+    node_a_id = json.loads(identity_a_path.read_text(encoding="utf-8"))["node_id"]
+
+    # Pre-create Node B's persistent identity with a different UUID and a different MDB
+    mdb_b_file = tmp_path / "BillingB.mdb"
+    _touch_mdb_file(str(mdb_b_file), b"mdb-node-b")
+    fencing_b = NodeFencingManager(pg_engine, str(identity_b_path), "node-b", lease_ttl_seconds=60)
+
+    with pytest.raises(FencingViolationError):
+        fencing_b.verify_or_bootstrap(str(mdb_b_file))
+
+    assert REPLICATOR_FENCING_OK._value.get() == 0.0
+
+    # Verify main() entrypoint exits with exact code 78 (EX_CONFIG)
+    scheduler_b = SyncScheduler(
+        fencing_manager=fencing_b,
+        mdb_path=str(mdb_b_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: _build_sample_mdb(),
+        snapshot_dir=str(tmp_path / "snaps_b"),
+    )
+    with patch("src.mdb_sync.main.configure_logging"), \
+         patch("src.mdb_sync.main.start_health_server"), \
+         patch("src.mdb_sync.main.init_db"), \
+         patch("src.mdb_sync.main.dispose_engine"), \
+         patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine), \
+         patch("src.mdb_sync.main.SyncScheduler", return_value=scheduler_b), \
+         pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == EX_CONFIG
+
+    # Confirm Node A's node_identity and public data were untouched
+    with pg_engine.connect() as conn:
+        db_node_id = conn.execute(
+            text("SELECT node_id FROM _mdb_rep.node_identity WHERE singleton_id = 1")
+        ).scalar()
+        assert db_node_id == node_a_id
+        bill_count = conn.execute(text('SELECT COUNT(*) FROM public."BILL_MASTER"')).scalar()
+        assert bill_count == 2
+
+
+def test_pure_mirror_fidelity_crud_and_schema_evolution(pg_test_db, tmp_path):
+    """Test 3: Inserts, updates, hard deletes, and newly added columns replicate 1:1 into public."""
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"mdb-initial")
+    identity_file = tmp_path / "identity.json"
+
+    fake_mdb = _build_sample_mdb()
+    fencing = NodeFencingManager(pg_engine, str(identity_file), "node-a", lease_ttl_seconds=60)
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        scheduler.run_once(force=True)
+
+        # Mutate Access schema and rows:
+        # 1. BILL_MASTER (keyed): add column, insert row 3, update row 1, hard delete row 2
+        fake_mdb.add_column("BILL_MASTER", "Transport_Ref", "VARCHAR", "TEXT")
+        fake_mdb.exec_write(
+            'UPDATE "BILL_MASTER" SET "Customer_Name" = ?, "Fright" = ?, "is_Ok" = ?, "Transport_Ref" = ? WHERE "Bill_ID" = 1',
+            ("Acme Updated", "250.7500", 0, "TR-01"),
+        )
+        fake_mdb.exec_write('DELETE FROM "BILL_MASTER" WHERE "Bill_ID" = 2')
+        fake_mdb.exec_write(
+            'INSERT INTO "BILL_MASTER" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (3, "  New Party ", "99.9900", 8.0, 4, "2026-11-05T09:15:00", 1, None, "TR-03"),
+        )
+
+        # 2. Bill_Detail (keyless): add column, remove one duplicate, update row, insert new row
+        fake_mdb.add_column("Bill_Detail", "HSN_Code", "LONG", "INTEGER")
+        fake_mdb.exec_write(
+            'DELETE FROM "Bill_Detail" WHERE rowid = (SELECT MIN(rowid) FROM "Bill_Detail" WHERE "Bill_ID" = 1)'
+        )
+        fake_mdb.exec_write('UPDATE "Bill_Detail" SET "Qty" = ?, "HSN_Code" = ? WHERE "Bill_ID" = 2', ("4.0000", 6109))
+        fake_mdb.exec_write('INSERT INTO "Bill_Detail" VALUES (?, ?, ?, ?, ?)', (3, 30, "Item C", "1.0000", 6203))
+
+        # 3. Composite_Items (composite PK): update existing + insert new
+        fake_mdb.exec_write('UPDATE "Composite_Items" SET "Note" = \'edited\' WHERE "LR_Id" = 10 AND "Bill_ID" = 1')
+        fake_mdb.exec_write('INSERT INTO "Composite_Items" VALUES (30, 3, \'third\')')
+
+        _touch_mdb_file(str(mdb_file), b"mdb-mutated-v2")
+        scheduler.run_once()
+
+    with pg_engine.connect() as conn:
+        # Verify additive column + exact CRUD in BILL_MASTER
+        bm_rows = conn.execute(
+            text(
+                'SELECT "Bill_ID", "Customer_Name", "Fright", "is_Ok", "Transport_Ref" '
+                'FROM public."BILL_MASTER" ORDER BY "Bill_ID"'
+            )
+        ).fetchall()
+        assert bm_rows == [
+            (1, "Acme Updated", Decimal("250.7500"), False, "TR-01"),
+            (3, "  New Party ", Decimal("99.9900"), True, "TR-03"),
+        ]
+
+        # Row 2 must also be removed from _mdb_rep.row_hashes
+        bm_hash_count = conn.execute(
+            text("SELECT COUNT(*) FROM _mdb_rep.row_hashes WHERE table_name = 'BILL_MASTER'")
+        ).scalar()
+        assert bm_hash_count == 2
+
+        # Verify keyless multiset mirror + additive column in Bill_Detail
+        bd_rows = conn.execute(
+            text(
+                'SELECT "Bill_ID", "LR_Id", "Item_Name", "Qty", "HSN_Code" '
+                'FROM public."Bill_Detail" ORDER BY "Bill_ID"'
+            )
+        ).fetchall()
+        assert bd_rows == [
+            (1, 10, "Widget A", Decimal("5.0000"), None),
+            (2, 20, "Gadget B", Decimal("4.0000"), 6109),
+            (3, 30, "Item C", Decimal("1.0000"), 6203),
+        ]
+
+        # Verify composite PK mirror
+        comp_rows = conn.execute(
+            text('SELECT "LR_Id", "Bill_ID", "Note" FROM public."Composite_Items" ORDER BY "LR_Id", "Bill_ID"')
+        ).fetchall()
+        assert comp_rows == [
+            (10, 1, "edited"),
+            (30, 3, "third"),
+        ]
+
+
+def test_mdbtools_unordered_scan_deterministic(pg_test_db, tmp_path):
+    """Verify MDBTools mode sorts unordered scans in Python and computes true max_pk."""
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"mdbtools-v1")
+    identity_file = tmp_path / "identity.json"
+
+    fake_mdb = _build_sample_mdb(simulate_mdbtools=True)
+    fencing = NodeFencingManager(pg_engine, str(identity_file), "node-mdbtools")
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{MDBTools}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        scheduler.run_once(force=True)
+
+        fake_mdb.exec_write(
+            'INSERT INTO "BILL_MASTER" VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (10, "Ten", "10.0000", 1.0, 1, "2026-11-10T00:00:00", 1, None),
+        )
+        fake_mdb.exec_write('DELETE FROM "BILL_MASTER" WHERE "Bill_ID" = 1')
+        _touch_mdb_file(str(mdb_file), b"mdbtools-v2")
+        scheduler.run_once()
+
+    with pg_engine.connect() as conn:
+        ids = [
+            r[0]
+            for r in conn.execute(text('SELECT "Bill_ID" FROM public."BILL_MASTER" ORDER BY "Bill_ID"'))
+        ]
+        assert ids == [2, 10]
+        max_pk = conn.execute(
+            text("SELECT last_max_pk FROM _mdb_rep.table_state WHERE table_name = 'BILL_MASTER'")
+        ).scalar()
+        assert max_pk == "10"
+
+
+def test_keyed_tail_and_rolling_reconciliation(pg_test_db, tmp_path):
+    """Verify rolling reconciliation catches historical updates outside the tail window."""
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"tail-v1")
+    identity_file = tmp_path / "identity.json"
+
+    fake_mdb = FakeMDBConnection()
+    fake_mdb.register_table(
+        "Items",
+        [("ID", "LONG", False), ("Val", "VARCHAR", True)],
+        ["ID"],
+        'CREATE TABLE "Items" ("ID" INTEGER PRIMARY KEY, "Val" TEXT)',
+    )
+    for i in range(1, 7):
+        fake_mdb.exec_write('INSERT INTO "Items" VALUES (?, ?)', (i, f"v{i}"))
+
+    fencing = NodeFencingManager(pg_engine, str(identity_file), "node-tail")
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        snapshot_dir=str(tmp_path / "snaps"),
+        reconcile_tail_window=2,  # tail is PK > 4 (rows 5, 6); historical is 1..4
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        scheduler.run_once(force=True)
+
+        # Update historical row 1 (outside tail > 4) and tail row 6, hard-delete row 2
+        fake_mdb.exec_write('UPDATE "Items" SET "Val" = \'v1_hist\' WHERE "ID" = 1')
+        fake_mdb.exec_write('UPDATE "Items" SET "Val" = \'v6_tail\' WHERE "ID" = 6')
+        fake_mdb.exec_write('DELETE FROM "Items" WHERE "ID" = 2')
+        _touch_mdb_file(str(mdb_file), b"tail-v2")
+        scheduler.run_once()
+
+    with pg_engine.connect() as conn:
+        rows = conn.execute(text('SELECT "ID", "Val" FROM public."Items" ORDER BY "ID"')).fetchall()
+        assert rows == [
+            (1, "v1_hist"),
+            (3, "v3"),
+            (4, "v4"),
+            (5, "v5"),
+            (6, "v6_tail"),
+        ]
+
+
+def test_scheduler_watchdog_debounce_and_stat_gate(pg_test_db, tmp_path):
+    """Verify watchdog triggers debounced replication and stat gate skips unchanged cycles while renewing lease."""
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"watch-v1")
+    identity_file = tmp_path / "identity.json"
+
+    fake_mdb = _build_sample_mdb()
+    fencing = NodeFencingManager(pg_engine, str(identity_file), "node-watch", lease_ttl_seconds=60)
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        debounce_ms=200,
+        max_poll_seconds=5.0,
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        first = scheduler.run_once(force=True)
+        assert len(first) == 3
+
+        # Unchanged file -> stat gate skips copy/ODBC work
+        skipped = scheduler.run_once(force=False)
+        assert skipped == []
+
+        # Debounced FS event simulation
+        scheduler._mark_dirty()
+        time.sleep(0.05)
+        scheduler._mark_dirty()
+        t_start = time.monotonic()
+        scheduler._wait_debounced()
+        elapsed = time.monotonic() - t_start
+        assert elapsed >= 0.18
+        assert not scheduler._dirty_event.is_set()
+
+
+def test_multiset_hash_sensitivity_and_database_config():
+    """Verify BLAKE2b multiset hash distinguishes duplicates and DB timeouts match mandates."""
+    h1 = compute_row_hash((1, "A"))
+    h2 = compute_row_hash((1, "a"))
+    assert h1 != h2
+    assert compute_multiset_hash([h1]) != compute_multiset_hash([h1, h1])
+
+    assert settings.DB_POOL_SIZE == 5
+    assert settings.DB_MAX_OVERFLOW == 5
+    assert settings.DB_CONNECT_TIMEOUT == 10
+    assert settings.DB_STATEMENT_TIMEOUT_MS == 30000
+    assert settings.DB_LOCK_TIMEOUT_MS == 5000
+
+    eng = db_module.get_engine()
+    assert eng.pool.size() == 5
+    assert eng.pool._max_overflow == 5
+
+    # Verify ThreadingHTTPServer is used
+    with patch("src.mdb_sync.utils.health.ThreadingHTTPServer") as mock_srv:
+        mock_srv.return_value.serve_forever = lambda: None
+        with patch.object(settings, "HEALTH_PORT", 0):
+            start_health_server()
+        mock_srv.assert_called_once()
+        assert mock_srv.call_args[0][1] is HealthAndMetricsHandler
+
+
+def test_mdbtools_hy000_catalog_fallback_and_utf8_encoding():
+    """Simulate libmdbodbc HY000 on cursor.tables()/columns()/primaryKeys() and verify CLI fallback."""
+    # 1. Verify UTF-8 encoding setup on MDBTools connections
+    mock_pyodbc_conn = MagicMock()
+    with patch("src.mdb_sync.scheduler.sync_scheduler.pyodbc.connect", return_value=mock_pyodbc_conn):
+        conn = default_open_mdb_readonly("/tmp/fake.mdb", "{MDBTools}")
+    assert conn is mock_pyodbc_conn
+    mock_pyodbc_conn.setdecoding.assert_any_call(pyodbc.SQL_CHAR, encoding="utf-8")
+    mock_pyodbc_conn.setdecoding.assert_any_call(pyodbc.SQL_WCHAR, encoding="utf-8")
+    mock_pyodbc_conn.setencoding.assert_called_once_with(encoding="utf-8")
+
+    # 2. Verify cursor.tables() called WITHOUT tableType= and falls back to mdb-tables/mdb-schema on HY000
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_conn.cursor.return_value = mock_cur
+
+    def tables_side_effect(*args, **kwargs):
+        assert "tableType" not in kwargs
+        raise pyodbc.Error("HY000", "The driver did not supply an error!")
+
+    mock_cur.tables.side_effect = tables_side_effect
+    mock_cur.columns.side_effect = pyodbc.Error("HY000", "Column TABLE_TYPE lost")
+    mock_cur.primaryKeys.side_effect = pyodbc.Error("HY000", "SQLPrimaryKeys unsupported")
+    mock_cur.statistics.side_effect = pyodbc.Error("HY000", "SQLStatistics unsupported")
+
+    access_ddl = """
+    CREATE TABLE [BILL_MASTER]
+     (
+        [Bill_ID] Long Integer NOT NULL,
+        [Customer_Name] Text (255),
+        [Fright] Currency
+    );
+    CREATE TABLE [Bill_Detail]
+     (
+        [Bill_ID] Long Integer,
+        [Qty] Double
+    );
+    """
+    pg_ddl = """
+    ALTER TABLE "bill_master" ADD CONSTRAINT "bill_master_pkey" PRIMARY KEY ("bill_id");
+    """
+
+    def fake_check_output(cmd, text=True):
+        if cmd[0] == "mdb-tables":
+            return "MSysObjects\n~TMPCLP123\nBILL_MASTER\nBill_Detail\n"
+        if cmd[0] == "mdb-schema" and len(cmd) == 2:
+            return access_ddl
+        if cmd[0] == "mdb-schema" and len(cmd) == 3 and cmd[2] == "postgres":
+            return pg_ddl
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    with patch("src.mdb_sync.core.introspector.subprocess.check_output", side_effect=fake_check_output):
+        catalog = introspect_mdb(mock_conn, mdb_path="/tmp/fake.mdb", is_mdbtools=True)
+
+    assert [t.name for t in catalog] == ["BILL_MASTER", "Bill_Detail"]
+    assert catalog[0].pk_columns == ["Bill_ID"]
+    assert [(c.name, c.pg_type) for c in catalog[0].columns] == [
+        ("Bill_ID", "BIGINT"),
+        ("Customer_Name", "TEXT"),
+        ("Fright", "NUMERIC(19,4)"),
+    ]
+    assert catalog[1].pk_columns == []
+
+
+def test_scheduler_isolates_pyodbc_error_from_postgres_reset(tmp_path):
+    """Verify pyodbc.Error does not call recreate_db_engine(), while SQLAlchemyError does."""
+    fencing = MagicMock()
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(tmp_path / "Billing.mdb"),
+        max_poll_seconds=0.01,
+    )
+
+    call_count = 0
+
+    def fake_run_once(force=False):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise pyodbc.Error("HY000", "The driver did not supply an error!")
+        if call_count == 2:
+            raise OperationalError("SELECT 1", {}, Exception("PG connection lost"))
+        scheduler.stop()
+        return []
+
+    scheduler.run_once = fake_run_once  # type: ignore[method-assign]
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.postgres_breaker.is_available", return_value=True), \
+         patch("src.mdb_sync.scheduler.sync_scheduler.recreate_db_engine") as mock_recreate:
+        scheduler.start()
+
+    assert mock_recreate.call_count == 1
+
+
+def test_safe_odbc_timestamp_converter_handles_corrupted_dates():
+    """Verify invalid Access dates (e.g. Feb 30 or zero dates) return None instead of crashing fetchall()."""
+    valid_ts = struct.pack("<hhhhhhI", 2024, 5, 18, 14, 30, 5, 123000000)
+    assert _safe_odbc_timestamp_converter(valid_ts) == datetime(2024, 5, 18, 14, 30, 5, 123000)
+
+    invalid_day_ts = struct.pack("<hhhhhhI", 2020, 2, 30, 0, 0, 0, 0)
+    assert _safe_odbc_timestamp_converter(invalid_day_ts) is None
+
+    zero_ts = struct.pack("<hhhhhhI", 0, 0, 0, 0, 0, 0, 0)
+    assert _safe_odbc_timestamp_converter(zero_ts) is None
+
+    valid_date = struct.pack("<hhh", 2025, 12, 31)
+    assert _safe_odbc_timestamp_converter(valid_date) == datetime(2025, 12, 31)
+
+    invalid_date = struct.pack("<hhh", 2021, 4, 31)
+    assert _safe_odbc_timestamp_converter(invalid_date) is None
+

@@ -1,19 +1,23 @@
-version: '3.8'
-
 services:
   worker:
     build:
       context: .
       dockerfile: infra/worker/Dockerfile.windows
+    ports:
+      - "8000:8000"
     volumes:
       # Mount the folder containing your MDB files
-      # Replace 'C:/Path/To/Data' with the actual host path
       - type: bind
         source: C:/data
         target: C:/data
+      # Persist local node fencing identity across container recreations
+      - type: bind
+        source: C:/mdb_rep
+        target: C:/mdb_rep
     env_file:
       - .env
     environment:
-      - POSTGRES_HOST=host.docker.internal # Connect to Postgres on the host
-      - MDB_PATH=C:/data/Billing.mdb        # Path inside the container
+      - POSTGRES_HOST=host.docker.internal
+      - MDB_PATH=C:/data/Billing.mdb
+      - NODE_IDENTITY_PATH=C:/mdb_rep/identity.json
     restart: always

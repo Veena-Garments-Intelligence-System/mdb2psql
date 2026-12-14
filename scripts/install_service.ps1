@@ -1,5 +1,6 @@
 # Install MDB Sync as a Windows Service
 # This script uses NSSM (Non-Sucking Service Manager) to install the worker.
+# All environment-specific configuration is loaded from .env.
 # RUN THIS SCRIPT AS ADMINISTRATOR.
 
 # --- ADMIN CHECK ---
@@ -9,28 +10,44 @@ if (-not $isAdmin) {
     exit 1
 }
 
-# --- CONFIGURATION ---
-$NSSM = "C:\tools\nssm.exe" # Path to nssm.exe (UPDATE THIS IF NEEDED)
-$SERVICE_NAME = "MDBSyncService"
+. (Join-Path $PSScriptRoot "common.ps1")
 
-# --- AUTOMATIC PATH DETECTION ---
-$BASE_DIR = Resolve-Path "$PSScriptRoot\.."
-$PYTHON_PATH = "$BASE_DIR\.venv\Scripts\python.exe"
-$LOG_FILE = "$BASE_DIR\logs\service.log"
+# --- LOAD CONFIGURATION FROM .ENV ---
+$BASE_DIR = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$ENV_FILE = Get-EnvFilePath -BaseDir $BASE_DIR
 
-if (-not (Test-Path $NSSM)) {
-    Write-Error "NSSM not found at $NSSM. Please install it and update the script."
+if (-not (Test-Path -LiteralPath $ENV_FILE)) {
+    Write-Error "Environment file not found at $ENV_FILE. Copy .env.example to .env and configure it first."
     exit 1
 }
 
-if (-not (Test-Path $PYTHON_PATH)) {
-    Write-Error "Virtual environment not found at $PYTHON_PATH. Please run 'python -m venv .venv' first."
+$dotEnv = Read-DotEnv -EnvFilePath $ENV_FILE
+
+$nssmConfig = Get-ConfigValue -DotEnv $dotEnv -Name "NSSM_PATH" -DefaultValue "C:\tools\nssm.exe"
+$NSSM = Resolve-ExecutablePath -BaseDir $BASE_DIR -Executable $nssmConfig
+$SERVICE_NAME = Get-ConfigValue -DotEnv $dotEnv -Name "SERVICE_NAME" -DefaultValue "MDBSyncService"
+$PYTHON_PATH = Resolve-PythonPath -BaseDir $BASE_DIR -DotEnv $dotEnv
+$logFileConfig = Get-ConfigValue -DotEnv $dotEnv -Name "SERVICE_LOG_FILE" -DefaultValue "logs/service.log"
+$LOG_FILE = Resolve-RepoPath -BaseDir $BASE_DIR -PathValue $logFileConfig
+$APP_MODULE = Get-ConfigValue -DotEnv $dotEnv -Name "APP_MODULE" -DefaultValue "src.mdb_sync.main"
+$SERVICE_START_TYPE = Get-ConfigValue -DotEnv $dotEnv -Name "SERVICE_START_TYPE" -DefaultValue "SERVICE_AUTO_START"
+$SERVICE_RESET_SECONDS = Get-ConfigValue -DotEnv $dotEnv -Name "SERVICE_RESET_SECONDS" -DefaultValue "86400"
+$SERVICE_RESTART_DELAY_MS = Get-ConfigValue -DotEnv $dotEnv -Name "SERVICE_RESTART_DELAY_MS" -DefaultValue "60000"
+
+if (-not (Test-Path -LiteralPath $NSSM)) {
+    Write-Error "NSSM not found at $NSSM. Install NSSM or update NSSM_PATH in $ENV_FILE."
     exit 1
 }
 
-# Ensure logs directory exists
-if (-not (Test-Path "$BASE_DIR\logs")) {
-    New-Item -ItemType Directory -Path "$BASE_DIR\logs" | Out-Null
+if (-not (Test-Path -LiteralPath $PYTHON_PATH)) {
+    Write-Error "Python executable not found at $PYTHON_PATH. Create the virtual environment or update PYTHON_PATH / VENV_DIR in $ENV_FILE."
+    exit 1
+}
+
+# Ensure log directory exists
+$logDir = Split-Path -Path $LOG_FILE -Parent
+if (-not [string]::IsNullOrWhiteSpace($logDir) -and -not (Test-Path -LiteralPath $logDir)) {
+    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
 
 Write-Host "Installing service $SERVICE_NAME..." -ForegroundColor Cyan
@@ -44,20 +61,34 @@ if ($existingService) {
 }
 
 # Install the service
-& $NSSM install $SERVICE_NAME $PYTHON_PATH "-m src.mdb_sync.main"
+& $NSSM install $SERVICE_NAME $PYTHON_PATH "-m $APP_MODULE"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Failed to install service $SERVICE_NAME."
     exit 1
 }
 
-& $NSSM set $SERVICE_NAME AppDirectory $BASE_DIR
-& $NSSM set $SERVICE_NAME AppStdout $LOG_FILE
-& $NSSM set $SERVICE_NAME AppStderr $LOG_FILE
-& $NSSM set $SERVICE_NAME Start SERVICE_AUTO_START
+$nssmSettings = @(
+    @("AppDirectory", $BASE_DIR),
+    @("AppStdout", $LOG_FILE),
+    @("AppStderr", $LOG_FILE),
+    @("Start", $SERVICE_START_TYPE)
+)
+foreach ($pair in $nssmSettings) {
+    & $NSSM set $SERVICE_NAME $pair[0] $pair[1]
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Failed to configure service $SERVICE_NAME ($($pair[0]))."
+        exit 1
+    }
+}
 
 # Configure Service Recovery Settings via sc.exe (Requirement 11)
-# Restarts service after 60s (60000ms) on 1st, 2nd, and subsequent failures. Reset failure count after 1 day (86400s)
-& sc.exe failure $SERVICE_NAME reset= 86400 actions= restart/60000/restart/60000/restart/60000
+# Restarts service on failure and resets failure count after SERVICE_RESET_SECONDS
+$failureActions = "restart/$SERVICE_RESTART_DELAY_MS/restart/$SERVICE_RESTART_DELAY_MS/restart/$SERVICE_RESTART_DELAY_MS"
+& sc.exe failure $SERVICE_NAME reset= $SERVICE_RESET_SECONDS actions= $failureActions
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Failed to configure failure recovery settings for $SERVICE_NAME."
+    exit 1
+}
 
 # Start the service
 & $NSSM start $SERVICE_NAME

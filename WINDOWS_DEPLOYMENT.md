@@ -36,12 +36,11 @@ To run the MDB Sync Platform as a persistent background service on Windows that 
 
 ## 2. Install as a Windows Service
 
-We use the provided script `scripts/install_service.ps1`. 
+We use the provided script `scripts/install_service.ps1`, which reads its configuration from `.env`.
 
-1.  Open `scripts/install_service.ps1` in an editor.
-2.  Update the `$NSSM` variable path if necessary.
-3.  Run PowerShell as **Administrator**.
-4.  Execute the script:
+1.  Ensure `.env` has your Windows service settings configured (`NSSM_PATH`, `SERVICE_NAME`, `SERVICE_LOG_FILE`, and optionally `PYTHON_PATH` / `VENV_DIR`).
+2.  Run PowerShell as **Administrator**.
+3.  Execute the script:
     ```powershell
     Set-ExecutionPolicy RemoteSigned -Scope Process
     .\scripts\install_service.ps1

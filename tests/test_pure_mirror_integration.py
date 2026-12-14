@@ -1,3 +1,4 @@
+import codecs
 from datetime import datetime
 from decimal import Decimal
 import json
@@ -21,6 +22,7 @@ from src.mdb_sync.scheduler.sync_scheduler import (
     SyncScheduler,
     _safe_odbc_timestamp_converter,
     default_open_mdb_readonly,
+    register_mdb_codecs,
 )
 from src.mdb_sync.utils.health import HealthAndMetricsHandler, start_health_server
 from src.mdb_sync.utils.metrics import REPLICATOR_FENCING_OK
@@ -672,4 +674,52 @@ def test_safe_odbc_timestamp_converter_handles_corrupted_dates():
 
     invalid_date = struct.pack("<hhh", 2021, 4, 31)
     assert _safe_odbc_timestamp_converter(invalid_date) is None
+
+
+def test_access_driver_registers_and_configures_tolerant_codecs():
+    """Verify Windows Access ODBC connections configure surrogate-safe WCHAR/WMETADATA and CHAR codecs."""
+    mock_pyodbc_conn = MagicMock()
+    with patch("src.mdb_sync.scheduler.sync_scheduler.pyodbc.connect", return_value=mock_pyodbc_conn):
+        conn = default_open_mdb_readonly(
+            r"D:\PACKING SLIP\Billing.mdb",
+            "{Microsoft Access Driver (*.mdb, *.accdb)}",
+        )
+    assert conn is mock_pyodbc_conn
+
+    expected_wchar = (
+        "mdb_utf32_le_replace" if getattr(pyodbc, "SQLWCHAR_SIZE", 2) == 4 else "mdb_utf16_le_replace"
+    )
+    mock_pyodbc_conn.setdecoding.assert_any_call(
+        pyodbc.SQL_CHAR, encoding="mdb_char_replace", ctype=pyodbc.SQL_CHAR
+    )
+    mock_pyodbc_conn.setdecoding.assert_any_call(
+        pyodbc.SQL_WCHAR, encoding=expected_wchar, ctype=pyodbc.SQL_WCHAR
+    )
+    mock_pyodbc_conn.setdecoding.assert_any_call(
+        pyodbc.SQL_WMETADATA, encoding=expected_wchar, ctype=pyodbc.SQL_WCHAR
+    )
+
+    register_mdb_codecs()
+    # Registered codecs must work via codecs.lookup / PyUnicode_Decode
+    assert codecs.lookup("mdb_utf16_le_replace").name == "mdb_utf16_le_replace"
+    assert codecs.lookup("mdb_char_replace").name == "mdb_char_replace"
+
+    # Unpaired UTF-16 surrogate at byte position 40-41 (matching production Access SQLColumns error)
+    raw_with_surrogate = ("A" * 20).encode("utf-16-le") + b"\x00\xd8" + "B".encode("utf-16-le")
+    decoded = raw_with_surrogate.decode("mdb_utf16_le_replace")
+    assert decoded == ("A" * 20) + "\ufffdB"
+    # Must encode cleanly to UTF-8 for PostgreSQL without surrogate errors
+    decoded.encode("utf-8")
+
+    # Valid surrogate pairs (emoji) and Unicode preserved
+    valid_unicode = "Café ₹ 😀".encode("utf-16-le")
+    assert valid_unicode.decode("mdb_utf16_le_replace") == "Café ₹ 😀"
+
+    # NUL-terminated driver buffer with trailing invalid surrogate bytes truncated cleanly
+    nul_trailing_garbage = "ColName".encode("utf-16-le") + b"\x00\x00\x00\xd8\xff"
+    assert nul_trailing_garbage.decode("mdb_utf16_le_replace") == "ColName"
+
+    # Narrow CHAR codec handles UTF-8, Windows-1252, and trailing NUL garbage
+    assert "Café".encode("utf-8").decode("mdb_char_replace") == "Café"
+    assert b"caf\xe9\x00\x92garbage".decode("mdb_char_replace") == "café"
 

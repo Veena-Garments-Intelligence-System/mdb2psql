@@ -1,3 +1,5 @@
+import codecs
+from collections.abc import Buffer
 from datetime import datetime, timezone
 import os
 import struct
@@ -26,6 +28,86 @@ from src.mdb_sync.utils.health import scheduler_state
 from src.mdb_sync.utils.metrics import REPLICATOR_LAST_SYNC_LAG_SECONDS
 
 logger = get_logger(__name__)
+
+
+_MDB_WCHAR_CODEC = "mdb_utf16_le_replace"
+_MDB_WCHAR_32_CODEC = "mdb_utf32_le_replace"
+_MDB_CHAR_CODEC = "mdb_char_replace"
+_CODEC_LOCK = threading.Lock()
+_CODECS_REGISTERED = False
+
+
+def _strip_at_nul(decoded: str) -> str:
+    nul_idx = decoded.find("\x00")
+    return decoded[:nul_idx] if nul_idx != -1 else decoded
+
+
+def _decode_utf16_le_tolerant(
+    input_bytes: Buffer,
+    errors: str = "strict",
+    /,
+) -> tuple[str, int]:
+    raw = bytes(input_bytes)
+    decoded, _ = codecs.utf_16_le_decode(raw, "replace", True)
+    return _strip_at_nul(decoded), len(raw)
+
+
+def _decode_utf32_le_tolerant(
+    input_bytes: Buffer,
+    errors: str = "strict",
+    /,
+) -> tuple[str, int]:
+    raw = bytes(input_bytes)
+    decoded, _ = codecs.utf_32_le_decode(raw, "replace", True)
+    return _strip_at_nul(decoded), len(raw)
+
+
+def _decode_char_tolerant(
+    input_bytes: Buffer,
+    errors: str = "strict",
+    /,
+) -> tuple[str, int]:
+    raw = bytes(input_bytes)
+    try:
+        decoded = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        decoded = raw.decode("cp1252", "replace")
+    return _strip_at_nul(decoded), len(raw)
+
+
+def _mdb_codec_search(name: str) -> codecs.CodecInfo | None:
+    norm = name.replace("-", "_").lower()
+    if norm == _MDB_WCHAR_CODEC:
+        return codecs.CodecInfo(
+            name=_MDB_WCHAR_CODEC,
+            encode=codecs.utf_16_le_encode,
+            decode=_decode_utf16_le_tolerant,
+        )
+    if norm == _MDB_WCHAR_32_CODEC:
+        return codecs.CodecInfo(
+            name=_MDB_WCHAR_32_CODEC,
+            encode=codecs.utf_32_le_encode,
+            decode=_decode_utf32_le_tolerant,
+        )
+    if norm == _MDB_CHAR_CODEC:
+        return codecs.CodecInfo(
+            name=_MDB_CHAR_CODEC,
+            encode=codecs.utf_8_encode,
+            decode=_decode_char_tolerant,
+        )
+    return None
+
+
+def register_mdb_codecs() -> None:
+    """Registers tolerant pyodbc decoding codecs for Access ODBC metadata and text columns."""
+    global _CODECS_REGISTERED
+    if _CODECS_REGISTERED:
+        return
+    with _CODEC_LOCK:
+        if _CODECS_REGISTERED:
+            return
+        codecs.register(_mdb_codec_search)
+        _CODECS_REGISTERED = True
 
 
 def _safe_odbc_timestamp_converter(raw_bytes: bytes | None) -> datetime | None:
@@ -59,6 +141,14 @@ def default_open_mdb_readonly(mdb_path: str, mdb_driver: str | None = None) -> A
         conn.setdecoding(pyodbc.SQL_CHAR, encoding="utf-8")
         conn.setdecoding(pyodbc.SQL_WCHAR, encoding="utf-8")
         conn.setencoding(encoding="utf-8")
+    else:
+        register_mdb_codecs()
+        wchar_codec = (
+            _MDB_WCHAR_32_CODEC if getattr(pyodbc, "SQLWCHAR_SIZE", 2) == 4 else _MDB_WCHAR_CODEC
+        )
+        conn.setdecoding(pyodbc.SQL_CHAR, encoding=_MDB_CHAR_CODEC, ctype=pyodbc.SQL_CHAR)
+        conn.setdecoding(pyodbc.SQL_WCHAR, encoding=wchar_codec, ctype=pyodbc.SQL_WCHAR)
+        conn.setdecoding(pyodbc.SQL_WMETADATA, encoding=wchar_codec, ctype=pyodbc.SQL_WCHAR)
     conn.add_output_converter(pyodbc.SQL_TYPE_TIMESTAMP, _safe_odbc_timestamp_converter)
     conn.add_output_converter(pyodbc.SQL_TYPE_DATE, _safe_odbc_timestamp_converter)
     return conn

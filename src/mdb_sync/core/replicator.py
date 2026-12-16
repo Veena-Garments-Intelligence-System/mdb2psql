@@ -8,7 +8,7 @@ import struct
 import time
 from typing import Any, Callable, Iterable
 
-from psycopg2.extras import Json, execute_batch, execute_values
+from psycopg2.extras import Json, execute_values
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
@@ -310,43 +310,50 @@ class PureMirrorReplicator:
 
         if deleted_pk_hashes:
             deleted_pk_vals = [
-                (bytes.fromhex(stored_hashes[h][0]),)
+                bytes.fromhex(stored_hashes[h][0])
                 if pk_col_schema.pg_type == "BYTEA" and isinstance(stored_hashes[h][0], str)
-                else (stored_hashes[h][0],)
+                else stored_hashes[h][0]
                 for h in deleted_pk_hashes
             ]
-            execute_batch(
-                raw_cur,
-                f"DELETE FROM {q_table} WHERE {q_pk} = %s",
-                deleted_pk_vals,
-                page_size=self.batch_size,
-            )
-            execute_batch(
-                raw_cur,
-                "DELETE FROM _mdb_rep.row_hashes WHERE table_name = %s AND pk_hash = %s",
-                [(table.name, h) for h in deleted_pk_hashes],
-                page_size=self.batch_size,
-            )
+            for i in range(0, len(deleted_pk_vals), self.batch_size):
+                chunk_vals = deleted_pk_vals[i : i + self.batch_size]
+                chunk_hashes = deleted_pk_hashes[i : i + self.batch_size]
+                raw_cur.execute(
+                    f"DELETE FROM {q_table} WHERE {q_pk} = ANY(%s)",
+                    (chunk_vals,),
+                )
+                raw_cur.execute(
+                    "DELETE FROM _mdb_rep.row_hashes WHERE table_name = %s AND pk_hash = ANY(%s)",
+                    (table.name, chunk_hashes),
+                )
 
         if to_update:
             non_pk_cols = [c for c in table.columns if c.name != pk_name]
             if non_pk_cols:
-                set_clause = ", ".join(f"{quote_ident(c.name)} = %s" for c in non_pk_cols)
+                set_clause = ", ".join(
+                    f"{quote_ident(c.name)} = v.c{i}::{c.pg_type}"
+                    for i, c in enumerate(non_pk_cols)
+                )
+                v_cols = ", ".join([f"c{i}" for i in range(len(non_pk_cols))] + ["pk"])
                 non_pk_indices = [i for i, c in enumerate(table.columns) if c.name != pk_name]
                 update_params = [
                     tuple(row[i] for i in non_pk_indices) + (pk_val,)
                     for _, pk_val, row, _ in to_update
                 ]
-                execute_batch(
+                execute_values(
                     raw_cur,
-                    f"UPDATE {q_table} SET {set_clause} WHERE {q_pk} = %s",
+                    f"UPDATE {q_table} AS t SET {set_clause} "
+                    f"FROM (VALUES %s) AS v({v_cols}) "
+                    f"WHERE t.{q_pk} = v.pk::{pk_col_schema.pg_type}",
                     update_params,
                     page_size=self.batch_size,
                 )
-            execute_batch(
+            execute_values(
                 raw_cur,
-                "UPDATE _mdb_rep.row_hashes SET row_hash = %s WHERE table_name = %s AND pk_hash = %s",
-                [(row_hash, table.name, pk_hash) for pk_hash, _, _, row_hash in to_update],
+                "UPDATE _mdb_rep.row_hashes AS r SET row_hash = v.rh::bytea "
+                "FROM (VALUES %s) AS v(tbl, pkh, rh) "
+                "WHERE r.table_name = v.tbl::text AND r.pk_hash = v.pkh::bytea",
+                [(table.name, pk_hash, row_hash) for pk_hash, _, _, row_hash in to_update],
                 page_size=self.batch_size,
             )
 
@@ -617,6 +624,7 @@ class PureMirrorReplicator:
     ) -> TableSyncResult:
         """Replicates a single table atomically inside a single PostgreSQL transaction."""
         with self.engine.begin() as pg_conn:
+            pg_conn.execute(text("SET LOCAL statement_timeout = '300000'"))
             if len(table.pk_columns) == 1:
                 result = self._replicate_single_pk_table(pg_conn, mdb_conn, table, is_mdbtools)
             else:

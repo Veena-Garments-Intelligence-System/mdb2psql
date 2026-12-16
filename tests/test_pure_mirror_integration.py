@@ -847,3 +847,78 @@ def test_scheduler_retries_transient_1206_torn_snapshot(pg_test_db, tmp_path):
     assert len(results) == 3
     assert scheduler_state.last_cycle_status == "SUCCESS"
 
+
+def test_safe_odbc_timestamp_converter_decodes_access_ole_and_text_dates():
+    """Verify 8-byte Access OLE Automation Dates, text timestamps, and invalid payloads."""
+    # 2026-12-14 15:30:00 in OLE Automation days since 1899-12-30
+    target = datetime(2026, 12, 14, 15, 30, 0)
+    oa_days = (target - datetime(1899, 12, 30)).total_seconds() / 86400.0
+    ole_bytes = struct.pack("<d", oa_days)
+    decoded_ole = _safe_odbc_timestamp_converter(ole_bytes)
+    assert decoded_ole is not None
+    assert abs((decoded_ole - target).total_seconds()) < 1e-3
+
+    # NaN / Inf / out-of-range OLE dates return None safely
+    assert _safe_odbc_timestamp_converter(struct.pack("<d", float("nan"))) is None
+    assert _safe_odbc_timestamp_converter(struct.pack("<d", float("inf"))) is None
+    assert _safe_odbc_timestamp_converter(struct.pack("<d", 1e12)) is None
+
+    # ASCII / UTF-8 / Date/Time Extended 7-digit fractional timestamps
+    assert _safe_odbc_timestamp_converter(b"2026-12-14 09:45:12\x00") == datetime(2026, 12, 14, 9, 45, 12)
+    assert _safe_odbc_timestamp_converter(b"2026-12-14 09:45:12.1234567\x00") == datetime(
+        2026, 12, 14, 9, 45, 12, 123456
+    )
+    assert _safe_odbc_timestamp_converter(b"2026-12-14") == datetime(2026, 12, 14, 0, 0, 0)
+
+    # Unrecognized garbage bytes log once and return None
+    assert _safe_odbc_timestamp_converter(b"\xff\xfe\xfd\xfc\xfb") is None
+
+
+def test_read_indexes_and_periodic_reconcile_on_stale_stat(pg_test_db, tmp_path):
+    """Verify ensure_pg_schema creates operational read indexes and force_reconcile_seconds catches stale mtime."""
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"idx-v1")
+    identity_file = tmp_path / "identity.json"
+
+    fake_mdb = _build_sample_mdb()
+    fencing = NodeFencingManager(pg_engine, str(identity_file), "node-idx", lease_ttl_seconds=60)
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        force_reconcile_seconds=0.05,
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        scheduler.run_once(force=True)
+
+        with pg_engine.connect() as conn:
+            idx_cols = conn.execute(
+                text(
+                    "SELECT tablename, indexdef FROM pg_indexes "
+                    "WHERE schemaname = 'public' AND tablename IN ('BILL_MASTER', 'Bill_Detail')"
+                )
+            ).fetchall()
+        idx_defs = " ".join(d for _, d in idx_cols)
+        assert '"BILL_DATE"' in idx_defs
+        assert '"Bill_ID"' in idx_defs
+
+        # Mutate in-memory MDB WITHOUT updating file mtime/size; periodic reconcile still catches it
+        fake_mdb.exec_write(
+            'INSERT INTO "BILL_MASTER" VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (99, "Stale Stat Corp", "42.0000", 1.0, 2, "2026-12-15T00:00:00", 1, None),
+        )
+        time.sleep(0.06)
+        reconciled = scheduler.run_once(force=False)
+        assert len(reconciled) == 3
+
+        with pg_engine.connect() as conn:
+            row99 = conn.execute(
+                text('SELECT "Customer_Name" FROM public."BILL_MASTER" WHERE "Bill_ID" = 99')
+            ).scalar()
+        assert row99 == "Stale Stat Corp"
+
+

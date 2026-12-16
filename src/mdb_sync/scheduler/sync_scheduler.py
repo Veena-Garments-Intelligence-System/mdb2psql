@@ -1,7 +1,9 @@
 import codecs
 from collections.abc import Buffer
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+import math
 import os
+import re
 import struct
 import threading
 import time
@@ -110,26 +112,95 @@ def register_mdb_codecs() -> None:
         _CODECS_REGISTERED = True
 
 
-def _safe_odbc_timestamp_converter(raw_bytes: bytes | None) -> datetime | None:
-    """Safely decodes ODBC TIMESTAMP_STRUCT / DATE_STRUCT, returning None on corrupted Access dates."""
-    if not raw_bytes:
+_OLE_AUTOMATION_EPOCH = datetime(1899, 12, 30)
+_UNRECOGNIZED_TS_LENGTHS: set[int] = set()
+_TEXT_TS_FORMATS = (
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d",
+    "%m/%d/%Y %H:%M:%S",
+    "%m/%d/%y %H:%M:%S",
+    "%d/%m/%Y %H:%M:%S",
+)
+
+
+def _parse_text_timestamp(text_val: str) -> datetime | None:
+    cleaned = text_val.replace("\x00", "").strip()
+    if not cleaned:
         return None
-    if len(raw_bytes) == 16:
-        year, month, day, hour, minute, second, frac = struct.unpack("<hhhhhhI", raw_bytes)
-        if year == 0 and month == 0 and day == 0:
+    normalized = re.sub(r"\.(\d{6})\d+", r".\1", cleaned)
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        pass
+    for fmt in _TEXT_TS_FORMATS:
+        try:
+            return datetime.strptime(normalized, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _safe_odbc_timestamp_converter(raw_bytes: bytes | bytearray | memoryview | str | datetime | date | None) -> datetime | None:
+    """Safely decodes ODBC TIMESTAMP_STRUCT, DATE_STRUCT, Access 8-byte OLE Date, or text timestamps."""
+    if raw_bytes is None:
+        return None
+    if isinstance(raw_bytes, datetime):
+        return raw_bytes
+    if isinstance(raw_bytes, date):
+        return datetime(raw_bytes.year, raw_bytes.month, raw_bytes.day)
+    if isinstance(raw_bytes, str):
+        return _parse_text_timestamp(raw_bytes)
+
+    raw = bytes(raw_bytes)
+    if not raw:
+        return None
+
+    if len(raw) == 16:
+        year, month, day, hour, minute, second, frac = struct.unpack("<hHHHHHI", raw)
+        if year <= 0 or month == 0 or day == 0:
             return None
         try:
             return datetime(year, month, day, hour, minute, second, min(999999, frac // 1000))
         except ValueError:
             return None
-    if len(raw_bytes) == 6:
-        year, month, day = struct.unpack("<hhh", raw_bytes)
-        if year == 0 and month == 0 and day == 0:
+
+    if len(raw) == 6:
+        year, month, day = struct.unpack("<hHH", raw)
+        if year <= 0 or month == 0 or day == 0:
             return None
         try:
             return datetime(year, month, day)
         except ValueError:
             return None
+
+    if len(raw) == 8:
+        (oa_days,) = struct.unpack("<d", raw)
+        if math.isnan(oa_days) or math.isinf(oa_days) or oa_days < -657434.0 or oa_days > 2958465.999999:
+            return None
+        try:
+            whole_days = math.trunc(oa_days)
+            frac_days = abs(oa_days - whole_days)
+            return _OLE_AUTOMATION_EPOCH + timedelta(days=whole_days) + timedelta(days=frac_days)
+        except (OverflowError, ValueError):
+            return None
+
+    # Fallback for text-encoded ODBC date/time buffers (e.g. Date/Time Extended or MDBTools)
+    try:
+        decoded_text = raw.decode("utf-8", errors="ignore")
+    except Exception:
+        decoded_text = ""
+    parsed_text = _parse_text_timestamp(decoded_text)
+    if parsed_text is not None:
+        return parsed_text
+
+    if len(raw) not in _UNRECOGNIZED_TS_LENGTHS:
+        _UNRECOGNIZED_TS_LENGTHS.add(len(raw))
+        logger.warning(
+            "Unrecognized ODBC timestamp byte payload; returning None",
+            byte_len=len(raw),
+            sample_hex=raw[:32].hex(),
+        )
     return None
 
 
@@ -151,6 +222,10 @@ def default_open_mdb_readonly(mdb_path: str, mdb_driver: str | None = None) -> A
         conn.setdecoding(pyodbc.SQL_WMETADATA, encoding=wchar_codec, ctype=pyodbc.SQL_WCHAR)
     conn.add_output_converter(pyodbc.SQL_TYPE_TIMESTAMP, _safe_odbc_timestamp_converter)
     conn.add_output_converter(pyodbc.SQL_TYPE_DATE, _safe_odbc_timestamp_converter)
+    for legacy_attr in ("SQL_TIMESTAMP", "SQL_DATE"):
+        legacy_code = getattr(pyodbc, legacy_attr, None)
+        if legacy_code is not None and legacy_code not in (pyodbc.SQL_TYPE_TIMESTAMP, pyodbc.SQL_TYPE_DATE):
+            conn.add_output_converter(legacy_code, _safe_odbc_timestamp_converter)
     return conn
 
 
@@ -196,6 +271,7 @@ class SyncScheduler:
         mdb_conn_factory: Callable[[str], Any] | None = None,
         debounce_ms: int | None = None,
         max_poll_seconds: float | None = None,
+        force_reconcile_seconds: float | None = None,
         snapshot_dir: str | None = None,
         snapshot_mode: str | None = None,
         snapshot_retry_attempts: int | None = None,
@@ -217,6 +293,11 @@ class SyncScheduler:
         self.debounce_seconds = (debounce_ms if debounce_ms is not None else settings.SYNC_DEBOUNCE_MS) / 1000.0
         self.max_poll_seconds = (
             max_poll_seconds if max_poll_seconds is not None else settings.MAX_POLL_INTERVAL_SECONDS
+        )
+        self.force_reconcile_seconds = (
+            force_reconcile_seconds
+            if force_reconcile_seconds is not None
+            else settings.FORCE_RECONCILE_INTERVAL_SECONDS
         )
         self.snapshot_dir = snapshot_dir if snapshot_dir is not None else settings.SNAPSHOT_DIR
         self.snapshot_mode = (
@@ -244,6 +325,7 @@ class SyncScheduler:
         self._event_lock = threading.Lock()
         self._last_fs_event_at: float = 0.0
         self._last_synced_stat: tuple[int, int] | None = None
+        self._last_sync_monotonic: float = 0.0
         self._observer: Any = None
 
     def _mark_dirty(self) -> None:
@@ -316,7 +398,11 @@ class SyncScheduler:
             return []
 
         changed, current_stat = SnapshotManager.has_changed(self.mdb_path, self._last_synced_stat)
-        if not force and not changed and scheduler_state.last_cycle_status == "SUCCESS":
+        reconcile_due = (
+            self.force_reconcile_seconds > 0
+            and (time.monotonic() - self._last_sync_monotonic) >= self.force_reconcile_seconds
+        )
+        if not force and not changed and not reconcile_due and scheduler_state.last_cycle_status == "SUCCESS":
             self.fencing_manager.engine = get_engine()
             self.fencing_manager.renew_lease(self.mdb_path)
             scheduler_state.fencing_ok = True
@@ -384,6 +470,7 @@ class SyncScheduler:
                     return []
 
         self._last_synced_stat = current_stat
+        self._last_sync_monotonic = time.monotonic()
         now_utc = datetime.now(timezone.utc)
         scheduler_state.last_cycle_completed_at = now_utc
         scheduler_state.last_cycle_monotonic = time.monotonic()

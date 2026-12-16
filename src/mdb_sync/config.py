@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     # Near Real-Time Replication Loop
     SYNC_DEBOUNCE_MS: int = 500
     MAX_POLL_INTERVAL_SECONDS: float = 10.0
+    FORCE_RECONCILE_INTERVAL_SECONDS: float = 60.0
     RECONCILE_TAIL_WINDOW: int = 5000
     BATCH_SIZE: int = 1000
 

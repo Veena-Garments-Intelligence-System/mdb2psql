@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import hashlib
 import re
 import subprocess
 from typing import Any
@@ -365,16 +366,24 @@ def _extract_columns(
         raise
 
     columns: list[ColumnSchema] = []
+    seen_cols: set[str] = set()
     for pos, crow in enumerate(col_rows, start=1):
-        col_name = str(_row_attr(crow, "column_name", 3))
+        raw_name = str(_row_attr(crow, "column_name", 3) or "").replace("\x00", "")
+        if not raw_name or raw_name in seen_cols:
+            continue
+        seen_cols.add(raw_name)
         sql_code = _row_attr(crow, "data_type", 4)
         type_name = str(_row_attr(crow, "type_name", 5) or "")
         nullable_flag = _row_attr(crow, "nullable", 10, 1)
-        ordinal = int(_row_attr(crow, "ordinal_position", 16, pos) or pos)
+        raw_ord = _row_attr(crow, "ordinal_position", 16, pos)
+        try:
+            ordinal = int(raw_ord) if raw_ord is not None else pos
+        except (TypeError, ValueError):
+            ordinal = pos
         pg_type = map_access_type_to_pg(type_name, sql_code)
         columns.append(
             ColumnSchema(
-                name=col_name,
+                name=raw_name,
                 access_type=type_name or str(sql_code or ""),
                 pg_type=pg_type,
                 nullable=(nullable_flag != 0),
@@ -384,6 +393,30 @@ def _extract_columns(
 
     columns.sort(key=lambda c: c.ordinal_position)
     return columns
+
+
+_READ_INDEX_COLUMNS: frozenset[str] = frozenset(
+    {
+        "Bill_ID",
+        "CUSTOMER_ID",
+        "Customer_ID",
+        "BILL_DATE",
+        "Receipt_Date",
+        "Receipt_ID",
+        "RG_ID",
+        "LR_ID",
+        "LR_Id",
+        "City_ID",
+        "City_Id",
+        "Item_ID",
+    }
+)
+
+
+def _make_index_name(table_name: str, col_name: str) -> str:
+    digest = hashlib.md5(f"{table_name}\x00{col_name}".encode("utf-8")).hexdigest()[:6]
+    prefix = re.sub(r"[^A-Za-z0-9_]+", "_", f"idx_{table_name}_{col_name}").strip("_")[:56]
+    return f"{prefix}_{digest}"
 
 
 def introspect_mdb(
@@ -410,6 +443,9 @@ def introspect_mdb(
                 is_mdbtools=is_mdbtools,
                 mdbtools_cols=mdbtools_cols,
             )
+            if not columns:
+                logger.warning("Skipping Access table with no introspected columns", table=table_name)
+                continue
             pk_cols = _extract_pk_columns(
                 cursor,
                 table_name=table_name,
@@ -418,7 +454,7 @@ def introspect_mdb(
                 mdbtools_schema_loaded=mdbtools_schema_loaded,
             )
             valid_col_names = {c.name for c in columns}
-            pk_cols = [c for c in pk_cols if c in valid_col_names]
+            pk_cols = list(dict.fromkeys(c for c in pk_cols if c in valid_col_names))
 
             catalog.append(
                 TableSchema(
@@ -436,7 +472,8 @@ def introspect_mdb(
 
 
 def ensure_pg_schema(pg_conn: Any, catalog: list[TableSchema]) -> dict[str, int]:
-    """Creates missing tables and runs additive ALTER TABLE ADD COLUMN IF NOT EXISTS in public."""
+    """Creates missing tables, runs additive ALTER TABLE ADD COLUMN IF NOT EXISTS, and ensures read indexes."""
+    pg_conn.execute(text("SET LOCAL statement_timeout = '300000'"))
     existing_rows = pg_conn.execute(
         text(
             """
@@ -505,5 +542,13 @@ def ensure_pg_schema(pg_conn: Any, catalog: list[TableSchema]) -> dict[str, int]
                         column=col.name,
                         pg_type=col.pg_type,
                     )
+
+        single_pk = table.pk_columns[0] if len(table.pk_columns) == 1 else None
+        for col in table.columns:
+            if col.name in _READ_INDEX_COLUMNS and col.name != single_pk:
+                idx_name = quote_ident(_make_index_name(table.name, col.name))
+                pg_conn.execute(
+                    text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {q_table} ({quote_ident(col.name)})")
+                )
 
     return {"tables_created": tables_created, "columns_added": columns_added}

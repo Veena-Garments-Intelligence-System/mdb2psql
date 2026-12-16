@@ -20,7 +20,7 @@ from src.mdb_sync.core.fencing import (
 )
 from src.mdb_sync.core.introspector import ensure_pg_schema, introspect_mdb
 from src.mdb_sync.core.replicator import PureMirrorReplicator, TableSyncResult
-from src.mdb_sync.core.snapshot import SnapshotManager
+from src.mdb_sync.core.snapshot import SnapshotManager, SnapshotTornError, VSSUnavailableError
 from src.mdb_sync.infrastructure.postgres.database import get_engine, recreate_db_engine
 from src.mdb_sync.logging_config import get_logger
 from src.mdb_sync.utils.circuit_breaker import postgres_breaker
@@ -180,6 +180,11 @@ class _MDBFileEventHandler(FileSystemEventHandler):
             self._on_change()
 
 
+def _is_torn_mdb_odbc_error(exc: pyodbc.Error) -> bool:
+    msg = str(exc)
+    return "-1206" in msg or "Cannot open database" in msg
+
+
 class SyncScheduler:
     """Event-driven near real-time MDB-to-PostgreSQL replication scheduler."""
 
@@ -192,6 +197,9 @@ class SyncScheduler:
         debounce_ms: int | None = None,
         max_poll_seconds: float | None = None,
         snapshot_dir: str | None = None,
+        snapshot_mode: str | None = None,
+        snapshot_retry_attempts: int | None = None,
+        snapshot_retry_delay_seconds: float | None = None,
         batch_size: int | None = None,
         reconcile_tail_window: int | None = None,
     ):
@@ -211,6 +219,19 @@ class SyncScheduler:
             max_poll_seconds if max_poll_seconds is not None else settings.MAX_POLL_INTERVAL_SECONDS
         )
         self.snapshot_dir = snapshot_dir if snapshot_dir is not None else settings.SNAPSHOT_DIR
+        self.snapshot_mode = (
+            snapshot_mode if snapshot_mode is not None else settings.SNAPSHOT_MODE
+        )
+        self.snapshot_retry_attempts = (
+            snapshot_retry_attempts
+            if snapshot_retry_attempts is not None
+            else settings.SNAPSHOT_RETRY_ATTEMPTS
+        )
+        self.snapshot_retry_delay_seconds = (
+            snapshot_retry_delay_seconds
+            if snapshot_retry_delay_seconds is not None
+            else settings.SNAPSHOT_RETRY_DELAY_SECONDS
+        )
         self.batch_size = batch_size if batch_size is not None else settings.BATCH_SIZE
         self.reconcile_tail_window = (
             reconcile_tail_window
@@ -307,35 +328,60 @@ class SyncScheduler:
 
         is_mdbtools = "MDBTools" in self.mdb_driver
         results: list[TableSyncResult] = []
+        attempts = max(1, self.snapshot_retry_attempts)
 
-        with SnapshotManager.create_snapshot(self.mdb_path, snapshot_dir=self.snapshot_dir) as snap_path:
-            mdb_conn = self.mdb_conn_factory(snap_path)
+        for attempt in range(1, attempts + 1):
+            entered_sync = False
             try:
-                catalog = introspect_mdb(
-                    mdb_conn,
-                    mdb_path=snap_path,
-                    is_mdbtools=is_mdbtools,
-                )
-                with self.fencing_manager.cycle_guard(self.mdb_path, catalog=catalog):
-                    with get_engine().begin() as pg_conn:
-                        ensure_pg_schema(pg_conn, catalog)
+                with SnapshotManager.create_snapshot(
+                    self.mdb_path,
+                    snapshot_dir=self.snapshot_dir,
+                    mode=self.snapshot_mode,
+                    retry_attempts=self.snapshot_retry_attempts,
+                    retry_delay_seconds=self.snapshot_retry_delay_seconds,
+                ) as snap_path:
+                    mdb_conn = self.mdb_conn_factory(snap_path)
+                    try:
+                        catalog = introspect_mdb(
+                            mdb_conn,
+                            mdb_path=snap_path,
+                            is_mdbtools=is_mdbtools,
+                        )
+                        entered_sync = True
+                        with self.fencing_manager.cycle_guard(self.mdb_path, catalog=catalog):
+                            with get_engine().begin() as pg_conn:
+                                ensure_pg_schema(pg_conn, catalog)
 
-                    replicator = PureMirrorReplicator(
-                        engine=get_engine(),
-                        batch_size=self.batch_size,
-                        reconcile_tail_window=self.reconcile_tail_window,
-                    )
-                    results = replicator.replicate_all(
-                        mdb_conn=mdb_conn,
-                        catalog=catalog,
-                        is_mdbtools=is_mdbtools,
-                        stop_check=self._stop_event.is_set,
-                    )
-            finally:
-                try:
-                    mdb_conn.close()
-                except Exception:
-                    pass
+                            replicator = PureMirrorReplicator(
+                                engine=get_engine(),
+                                batch_size=self.batch_size,
+                                reconcile_tail_window=self.reconcile_tail_window,
+                            )
+                            results = replicator.replicate_all(
+                                mdb_conn=mdb_conn,
+                                catalog=catalog,
+                                is_mdbtools=is_mdbtools,
+                                stop_check=self._stop_event.is_set,
+                            )
+                    finally:
+                        try:
+                            mdb_conn.close()
+                        except Exception:
+                            pass
+                break
+            except pyodbc.Error as exc:
+                if entered_sync or not _is_torn_mdb_odbc_error(exc) or attempt >= attempts:
+                    raise
+                logger.warning(
+                    "MDB snapshot appeared torn during concurrent write; retrying",
+                    attempt=attempt,
+                    max_attempts=attempts,
+                    error=str(exc),
+                )
+                if self.snapshot_retry_delay_seconds > 0 and self._stop_event.wait(
+                    timeout=self.snapshot_retry_delay_seconds
+                ):
+                    return []
 
         self._last_synced_stat = current_stat
         now_utc = datetime.now(timezone.utc)
@@ -372,10 +418,10 @@ class SyncScheduler:
                     logger.warning("Advisory lock held by another worker; backing off", error=str(exc))
                     self._stop_event.wait(timeout=self.max_poll_seconds)
                     continue
-                except pyodbc.Error as exc:
+                except (pyodbc.Error, SnapshotTornError, VSSUnavailableError) as exc:
                     scheduler_state.last_cycle_status = "MDB_ERROR"
                     logger.error(
-                        "MDB ODBC operation failed; skipping Postgres pool reset",
+                        "MDB snapshot/ODBC operation failed; skipping Postgres pool reset",
                         error=str(exc),
                         exc_info=True,
                     )

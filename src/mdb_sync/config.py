@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     MDB_PATH: str = "./data/raw/Billing.mdb"
     MDB_DRIVER: str = "{Microsoft Access Driver (*.mdb, *.accdb)}"
     SNAPSHOT_DIR: str | None = None
+    SNAPSHOT_MODE: str = "auto"  # auto | vss | copy | direct
+    SNAPSHOT_RETRY_ATTEMPTS: int = 3
+    SNAPSHOT_RETRY_DELAY_SECONDS: float = 2.0
 
     def mdb_connection_string(self, mdb_path: str | None = None) -> str:
         path = mdb_path or self.MDB_PATH

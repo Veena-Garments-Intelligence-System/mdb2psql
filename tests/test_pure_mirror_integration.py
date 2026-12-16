@@ -17,6 +17,7 @@ from src.mdb_sync.config import settings
 from src.mdb_sync.core.fencing import EX_CONFIG, FencingViolationError, NodeFencingManager
 from src.mdb_sync.core.introspector import introspect_mdb, map_access_type_to_pg
 from src.mdb_sync.core.replicator import compute_multiset_hash, compute_row_hash
+from src.mdb_sync.core.snapshot import SnapshotManager, SnapshotTornError, VSSUnavailableError
 from src.mdb_sync.infrastructure.postgres import database as db_module
 from src.mdb_sync.scheduler.sync_scheduler import (
     SyncScheduler,
@@ -24,7 +25,7 @@ from src.mdb_sync.scheduler.sync_scheduler import (
     default_open_mdb_readonly,
     register_mdb_codecs,
 )
-from src.mdb_sync.utils.health import HealthAndMetricsHandler, start_health_server
+from src.mdb_sync.utils.health import HealthAndMetricsHandler, start_health_server, scheduler_state
 from src.mdb_sync.utils.metrics import REPLICATOR_FENCING_OK
 from tests.conftest import FakeMDBConnection
 
@@ -722,4 +723,127 @@ def test_access_driver_registers_and_configures_tolerant_codecs():
     # Narrow CHAR codec handles UTF-8, Windows-1252, and trailing NUL garbage
     assert "Café".encode("utf-8").decode("mdb_char_replace") == "Café"
     assert b"caf\xe9\x00\x92garbage".decode("mdb_char_replace") == "café"
+
+
+def test_snapshot_manager_concurrent_write_detection_direct_and_vss(tmp_path):
+    """Verify verified-copy torn detection, direct mode, and Windows VSS shadow copy + fallback."""
+    src_mdb = tmp_path / "Billing.mdb"
+    src_mdb.write_bytes(b"VALID_MDB_HEADER_AND_PAGES")
+    snap_dir = tmp_path / "snaps"
+
+    # 1. Direct mode yields live path without copying or unlinking it
+    with SnapshotManager.create_snapshot(str(src_mdb), snapshot_dir=str(snap_dir), mode="direct") as p:
+        assert p == str(src_mdb)
+    assert src_mdb.exists()
+
+    # 2. Copy mode detects mid-copy stat change, retries, and succeeds once stable
+    stats = iter([(26, 100), (27, 200), (27, 200), (27, 200)])
+    with patch.object(SnapshotManager, "get_file_stat", side_effect=lambda _: next(stats)):
+        with SnapshotManager.create_snapshot(
+            str(src_mdb),
+            snapshot_dir=str(snap_dir),
+            mode="copy",
+            retry_attempts=2,
+            retry_delay_seconds=0.0,
+        ) as p:
+            assert p != str(src_mdb)
+            assert os.path.exists(p)
+        assert not os.path.exists(p)
+
+    # 3. Copy mode raises SnapshotTornError if source changes on every attempt
+    changing_stats = iter([(10, 1), (10, 2), (10, 3), (10, 4)])
+    with patch.object(SnapshotManager, "get_file_stat", side_effect=lambda _: next(changing_stats)):
+        with pytest.raises(SnapshotTornError):
+            with SnapshotManager.create_snapshot(
+                str(src_mdb),
+                snapshot_dir=str(snap_dir),
+                mode="copy",
+                retry_attempts=2,
+                retry_delay_seconds=0.0,
+            ):
+                pass
+    assert list(snap_dir.glob("mdb_rep_snap_*.mdb")) == []
+
+    # 4. Windows VSS snapshot path copies from frozen shadow and cleans up shadow before yielding
+    vss_backing = tmp_path / "vss_device" / "ESTIMATE SLIP" / "Billing.mdb"
+    vss_backing.parent.mkdir(parents=True)
+    vss_backing.write_bytes(b"FROZEN_VSS_CONTENT")
+    deleted_shadows: list[str] = []
+
+    def fake_vss_copy(source_path, dest_path):
+        assert source_path == r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy7\ESTIMATE SLIP\Billing.mdb"
+        with open(dest_path, "wb") as fh:
+            fh.write(vss_backing.read_bytes())
+
+    with patch("src.mdb_sync.core.snapshot.os.name", "nt"), \
+         patch("src.mdb_sync.core.snapshot._is_fixed_windows_volume", return_value=True), \
+         patch(
+             "src.mdb_sync.core.snapshot._create_vss_shadow",
+             return_value=("{SHADOW-1}", r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy7"),
+         ), \
+         patch("src.mdb_sync.core.snapshot._delete_vss_shadow", side_effect=deleted_shadows.append), \
+         patch("src.mdb_sync.core.snapshot._copy_file_with_retries", side_effect=fake_vss_copy):
+        with SnapshotManager.create_snapshot(
+            r"G:\ESTIMATE SLIP\Billing.mdb",
+            snapshot_dir=str(snap_dir),
+            mode="auto",
+        ) as p:
+            assert deleted_shadows == ["{SHADOW-1}"]
+            with open(p, "rb") as fh:
+                assert fh.read() == b"FROZEN_VSS_CONTENT"
+
+    # 5. Auto mode falls back to verified copy when VSS is unavailable (e.g., network drive)
+    SnapshotManager._vss_fallback_logged = False
+    with patch("src.mdb_sync.core.snapshot.os.name", "nt"), \
+         patch(
+             "src.mdb_sync.core.snapshot._snapshot_via_vss",
+             side_effect=VSSUnavailableError("Volume G:\\ is not a local fixed disk"),
+         ):
+        with SnapshotManager.create_snapshot(
+            str(src_mdb),
+            snapshot_dir=str(snap_dir),
+            mode="auto",
+            retry_attempts=1,
+            retry_delay_seconds=0.0,
+        ) as p:
+            with open(p, "rb") as fh:
+                assert fh.read() == b"VALID_MDB_HEADER_AND_PAGES"
+
+
+def test_scheduler_retries_transient_1206_torn_snapshot(pg_test_db, tmp_path):
+    """Verify SyncScheduler retries -1206 torn-snapshot failures within run_once() and succeeds."""
+    pg_engine, _ = pg_test_db
+    mdb = _build_sample_mdb()
+    mdb_file = tmp_path / "Billing.mdb"
+    mdb_file.write_bytes(b"initial")
+
+    fencing = NodeFencingManager(pg_engine, str(tmp_path / "identity.json"), "node-1206", 60)
+    attempts = 0
+
+    def flaky_conn_factory(_snap_path: str):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise pyodbc.Error(
+                "HY000",
+                "[HY000] [Microsoft][ODBC Microsoft Access Driver] Cannot open database '(unknown)'. (-1206)",
+            )
+        return mdb
+
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=flaky_conn_factory,
+        snapshot_dir=str(tmp_path / "snaps"),
+        snapshot_mode="copy",
+        snapshot_retry_attempts=3,
+        snapshot_retry_delay_seconds=0.0,
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        results = scheduler.run_once(force=True)
+    assert attempts == 2
+    assert len(results) == 3
+    assert scheduler_state.last_cycle_status == "SUCCESS"
 

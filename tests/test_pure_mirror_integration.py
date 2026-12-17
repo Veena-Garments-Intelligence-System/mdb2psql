@@ -791,6 +791,18 @@ def test_access_driver_registers_and_configures_tolerant_codecs():
     nul_trailing_garbage = "ColName".encode("utf-16-le") + b"\x00\x00\x00\xd8\xff"
     assert nul_trailing_garbage.decode("mdb_utf16_le_replace") == "ColName"
 
+    # Windows Access ODBC SQLTables/SQLColumns single-byte ASCII buffers decoded cleanly
+    # (prevents \u5953\u5453... / \u4154\u4c42\ufffd mojibake on SYSTEM TABLE, TABLE, VIEW, etc.)
+    assert b"SYSTEM TABLE".decode("mdb_utf16_le_replace") == "SYSTEM TABLE"
+    assert b"TABLE".decode("mdb_utf16_le_replace") == "TABLE"
+    assert b"VIEW".decode("mdb_utf16_le_replace") == "VIEW"
+    assert b"MSysAccessStorage".decode("mdb_utf16_le_replace") == "MSysAccessStorage"
+    assert b"BILL_MASTER\x00\x99\xff".decode("mdb_utf16_le_replace") == "BILL_MASTER"
+    assert b"Y".decode("mdb_utf16_le_replace") == "Y"
+    # True 1-char & 2-char UTF-16-LE ASCII still decode cleanly as UTF-16-LE
+    assert "A".encode("utf-16-le").decode("mdb_utf16_le_replace") == "A"
+    assert "AB".encode("utf-16-le").decode("mdb_utf16_le_replace") == "AB"
+
     # Narrow CHAR codec handles UTF-8, Windows-1252, and trailing NUL garbage
     assert "Café".encode("utf-8").decode("mdb_char_replace") == "Café"
     assert b"caf\xe9\x00\x92garbage".decode("mdb_char_replace") == "café"

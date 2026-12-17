@@ -56,6 +56,14 @@ def _decode_utf16_le_tolerant(
     /,
 ) -> tuple[str, int]:
     raw = bytes(input_bytes)
+    # Windows Access ODBC catalog calls (SQLTables/SQLColumns) can return narrow
+    # single-byte ASCII bytes inside SQL_WCHAR/SQL_WMETADATA buffers when a custom
+    # SQL_WCHAR codec is active. Detect un-widened ASCII before UTF-16-LE decoding.
+    first_chunk = raw.split(b"\x00", 1)[0]
+    if (len(first_chunk) >= 2 or (len(raw) == 1 and len(first_chunk) == 1)) and all(
+        b in (0x09, 0x0A, 0x0D) or 0x20 <= b <= 0x7E for b in first_chunk
+    ):
+        return first_chunk.decode("ascii"), len(raw)
     decoded, _ = codecs.utf_16_le_decode(raw, "replace", True)
     return _strip_at_nul(decoded), len(raw)
 

@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import ctypes
+import errno
 import json
 import ntpath
 import os
@@ -47,6 +48,26 @@ class SnapshotTornError(RuntimeError):
 
 class VSSUnavailableError(RuntimeError):
     """Raised when a Windows Volume Shadow Copy snapshot cannot be created for the source path."""
+
+
+class InsufficientDiskSpaceError(OSError):
+    """Raised when target snapshot directory lacks at least 2x the source MDB size in free space."""
+
+
+def _ensure_sufficient_disk_space(source_path: str, target_dir: str) -> None:
+    """Require at least 2x source MDB file size free in target_dir before copying."""
+    os.makedirs(target_dir, exist_ok=True)
+    if not os.path.exists(source_path):
+        return
+    mdb_size = os.path.getsize(source_path)
+    required_bytes = mdb_size * 2
+    free_bytes = shutil.disk_usage(target_dir).free
+    if free_bytes < required_bytes:
+        raise InsufficientDiskSpaceError(
+            errno.ENOSPC,
+            f"Insufficient free disk space in {target_dir}: free={free_bytes} bytes, "
+            f"required={required_bytes} bytes (2x {mdb_size} bytes)",
+        )
 
 
 def _split_windows_volume(mdb_path: str) -> tuple[str, str]:
@@ -136,6 +157,7 @@ def _copy_to_temp(
     retry_delay_seconds: float,
 ) -> str:
     os.makedirs(target_dir, exist_ok=True)
+    _ensure_sufficient_disk_space(source_path, target_dir)
     attempts = max(1, retry_attempts) if verify_source_stat else 1
 
     for attempt in range(1, attempts + 1):
@@ -166,7 +188,7 @@ def _copy_to_temp(
             )
             if retry_delay_seconds > 0:
                 time.sleep(retry_delay_seconds)
-        except Exception:
+        except BaseException:
             try:
                 os.unlink(tmp_copy)
             except OSError:
@@ -183,6 +205,7 @@ def _snapshot_via_vss(mdb_path: str, target_dir: str) -> str:
     volume, rel_path = _split_windows_volume(mdb_path)
     if not _is_fixed_windows_volume(volume):
         raise VSSUnavailableError(f"Volume {volume} is not a local fixed disk")
+    _ensure_sufficient_disk_space(mdb_path, target_dir)
 
     shadow_id, device_object = _create_vss_shadow(volume)
     try:
@@ -223,18 +246,19 @@ class SnapshotManager:
     def create_snapshot(
         mdb_path: str,
         snapshot_dir: str | None = None,
-        mode: str = "auto",
+        mode: str = "direct",
         retry_attempts: int = 3,
         retry_delay_seconds: float = 2.0,
+        use_snapshot_copy: bool | None = None,
     ) -> Iterator[str]:
-        """Provides a consistent snapshot path of the live .mdb according to SNAPSHOT_MODE."""
-        normalized_mode = (mode or "auto").strip().lower()
+        """Provides the source MDB path directly by default, or copies only when opted in."""
+        normalized_mode = (mode or "direct").strip().lower()
         if normalized_mode not in _VALID_SNAPSHOT_MODES:
             raise ValueError(
                 f"Invalid SNAPSHOT_MODE {mode!r}; expected one of {sorted(_VALID_SNAPSHOT_MODES)}"
             )
 
-        if normalized_mode == "direct":
+        if use_snapshot_copy is False or normalized_mode == "direct":
             yield mdb_path
             return
 

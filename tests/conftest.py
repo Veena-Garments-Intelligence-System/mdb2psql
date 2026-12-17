@@ -165,10 +165,20 @@ class FakeMDBCursor:
             converted_rows.reverse()
 
         self._rows = converted_rows
+        self._offset = 0
         return self
 
+    def fetchmany(self, size: int = 1) -> list[tuple[Any, ...]]:
+        if self._offset >= len(self._rows):
+            return []
+        chunk = self._rows[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return list(chunk)
+
     def fetchall(self) -> list[tuple[Any, ...]]:
-        return list(self._rows)
+        out = list(self._rows[self._offset :])
+        self._offset = len(self._rows)
+        return out
 
     def close(self) -> None:
         self._sqlite_cur.close()

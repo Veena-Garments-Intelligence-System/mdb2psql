@@ -6,7 +6,7 @@ import json
 import math
 import struct
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from psycopg2.extras import Json, execute_values
 from sqlalchemy import text
@@ -59,16 +59,20 @@ def _encode_value_for_hash(val: Any) -> bytes:
     if isinstance(val, float):
         if math.isnan(val):
             return b"\x03NaN"
-        return b"\x03" + struct.pack("!d", val)
+        norm_f = 0.0 if val == 0.0 else val
+        return b"\x03" + struct.pack("!d", norm_f)
     if isinstance(val, Decimal):
-        return b"\x04" + str(val.normalize()).encode("ascii")
+        norm_d = Decimal("0") if val == 0 else val.normalize()
+        return b"\x04" + format(norm_d, "f").encode("ascii")
     if isinstance(val, datetime):
-        return b"\x05" + val.isoformat().encode("ascii")
+        dt = val.replace(tzinfo=None) if val.tzinfo is not None else val
+        return b"\x05" + dt.isoformat(timespec="microseconds").encode("ascii")
     if isinstance(val, date):
         return b"\x06" + val.isoformat().encode("ascii")
     if isinstance(val, (bytes, bytearray, memoryview)):
         return b"\x07" + bytes(val)
-    return b"\x08" + str(val).encode("utf-8")
+    cleaned = str(val).replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    return b"\x08" + cleaned.encode("utf-8")
 
 
 def compute_row_hash(row: tuple[Any, ...]) -> bytes:
@@ -157,6 +161,45 @@ class PureMirrorReplicator:
         self.batch_size = batch_size
         self.reconcile_tail_window = reconcile_tail_window
 
+    def _iter_mdb_batches(
+        self,
+        mdb_conn: Any,
+        query: str,
+        params: tuple[Any, ...] = (),
+        columns: list[ColumnSchema] | None = None,
+    ) -> Iterator[list[tuple[Any, ...]]]:
+        """Stream rows from Access ODBC cursor in batches without materializing whole tables."""
+        cursor = mdb_conn.cursor()
+        try:
+            cursor.execute(query, params)
+            if hasattr(cursor, "fetchmany"):
+                while True:
+                    batch = cursor.fetchmany(self.batch_size)
+                    if not batch:
+                        break
+                    if columns is None:
+                        yield [tuple(r) for r in batch]
+                    else:
+                        yield [
+                            tuple(_coerce_driver_value(val, col) for val, col in zip(row, columns))
+                            for row in batch
+                        ]
+            else:
+                rows = cursor.fetchall()
+                if rows:
+                    if columns is None:
+                        yield [tuple(r) for r in rows]
+                    else:
+                        yield [
+                            tuple(_coerce_driver_value(val, col) for val, col in zip(row, columns))
+                            for row in rows
+                        ]
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
     def _fetch_mdb_rows(
         self,
         mdb_conn: Any,
@@ -164,21 +207,10 @@ class PureMirrorReplicator:
         params: tuple[Any, ...] = (),
         columns: list[ColumnSchema] | None = None,
     ) -> list[tuple[Any, ...]]:
-        cursor = mdb_conn.cursor()
-        try:
-            cursor.execute(query, params)
-            rows = cursor.fetchall()
-            if columns is None:
-                return [tuple(r) for r in rows]
-            return [
-                tuple(_coerce_driver_value(val, col) for val, col in zip(row, columns))
-                for row in rows
-            ]
-        finally:
-            try:
-                cursor.close()
-            except Exception:
-                pass
+        out: list[tuple[Any, ...]] = []
+        for batch in self._iter_mdb_batches(mdb_conn, query, params=params, columns=columns):
+            out.extend(batch)
+        return out
 
     def _replicate_single_pk_table(
         self,
@@ -191,24 +223,24 @@ class PureMirrorReplicator:
         pk_name = table.pk_columns[0]
         pk_idx = next(i for i, c in enumerate(table.columns) if c.name == pk_name)
         pk_col_schema = table.columns[pk_idx]
-        is_int_pk = pk_col_schema.pg_type in ("BIGINT", "INTEGER")
 
         mdb_table_ref = format_mdb_ident(table.name, is_mdbtools)
         mdb_col_refs = ", ".join(format_mdb_ident(c.name, is_mdbtools) for c in table.columns)
-        mdb_pk_ref = format_mdb_ident(pk_name, is_mdbtools)
 
         state_row = pg_conn.execute(
             text(
                 """
-                SELECT last_max_pk, last_reconcile_pk
+                SELECT last_max_pk, last_reconcile_pk, row_count, status
                 FROM _mdb_rep.table_state
                 WHERE table_name = :t
                 """
             ),
             {"t": table.name},
         ).fetchone()
-        last_max_pk = state_row[0] if state_row else None
-        last_reconcile_pk = state_row[1] if state_row else None
+        prev_max_pk = state_row[0] if state_row else None
+        prev_reconcile_pk = state_row[1] if state_row else None
+        prev_row_count = int(state_row[2]) if (state_row and state_row[2] is not None) else None
+        prev_status = state_row[3] if state_row else None
 
         raw_cur = pg_conn.connection.dbapi_connection.cursor()
         raw_cur.execute(
@@ -219,91 +251,56 @@ class PureMirrorReplicator:
             bytes(r[0]): (r[1], bytes(r[2])) for r in raw_cur.fetchall()
         }
 
-        scanned_rows: dict[bytes, tuple[Any, tuple[Any, ...], bytes]] = {}
-        new_max_pk: Any = last_max_pk
-        new_reconcile_pk: Any = last_reconcile_pk
-
-        use_full_scan = is_mdbtools or last_max_pk is None or not is_int_pk
-        if use_full_scan:
-            order_clause = "" if is_mdbtools else f" ORDER BY {mdb_pk_ref} ASC"
-            rows = self._fetch_mdb_rows(
-                mdb_conn,
-                f"SELECT {mdb_col_refs} FROM {mdb_table_ref}{order_clause}",
-                columns=table.columns,
-            )
-            if is_mdbtools:
-                rows.sort(key=lambda r: _pk_sort_key(r[pk_idx]))
-
-            for row in rows:
-                pk_val = row[pk_idx]
-                pk_hash = compute_pk_hash((pk_val,))
-                row_hash = compute_row_hash(row)
-                scanned_rows[pk_hash] = (pk_val, row, row_hash)
-            if rows:
-                new_max_pk = str(max(rows, key=lambda r: _pk_sort_key(r[pk_idx]))[pk_idx])
-            live_pk_hashes = set(scanned_rows.keys())
-            total_rows = len(rows)
-        else:
-            pk_only_rows = self._fetch_mdb_rows(
-                mdb_conn,
-                f"SELECT {mdb_pk_ref} FROM {mdb_table_ref}",
-                columns=[pk_col_schema],
-            )
-            live_pk_hashes = {compute_pk_hash((r[0],)) for r in pk_only_rows}
-            total_rows = len(pk_only_rows)
-
-            last_max_int = int(float(str(last_max_pk)))
-            tail_start = max(0, last_max_int - self.reconcile_tail_window)
-
-            tail_rows = self._fetch_mdb_rows(
-                mdb_conn,
-                f"SELECT {mdb_col_refs} FROM {mdb_table_ref} WHERE {mdb_pk_ref} > ? ORDER BY {mdb_pk_ref} ASC",
-                params=(tail_start,),
-                columns=table.columns,
-            )
-            for row in tail_rows:
-                pk_val = row[pk_idx]
-                pk_hash = compute_pk_hash((pk_val,))
-                row_hash = compute_row_hash(row)
-                scanned_rows[pk_hash] = (pk_val, row, row_hash)
-
-            if tail_start > 0:
-                rec_start = int(float(str(last_reconcile_pk))) if last_reconcile_pk is not None else 0
-                hist_rows = self._fetch_mdb_rows(
-                    mdb_conn,
-                    (
-                        f"SELECT {mdb_col_refs} FROM {mdb_table_ref} "
-                        f"WHERE {mdb_pk_ref} > ? AND {mdb_pk_ref} <= ? "
-                        f"ORDER BY {mdb_pk_ref} ASC"
-                    ),
-                    params=(rec_start, tail_start),
-                    columns=table.columns,
-                )
-                chunk = hist_rows[: self.reconcile_tail_window]
-                for row in chunk:
-                    pk_val = row[pk_idx]
-                    pk_hash = compute_pk_hash((pk_val,))
-                    row_hash = compute_row_hash(row)
-                    scanned_rows[pk_hash] = (pk_val, row, row_hash)
-                if len(hist_rows) > self.reconcile_tail_window and chunk:
-                    new_reconcile_pk = str(chunk[-1][pk_idx])
-                else:
-                    new_reconcile_pk = None
-
-            if pk_only_rows:
-                non_null_pks = [r[0] for r in pk_only_rows if r[0] is not None]
-                if non_null_pks:
-                    new_max_pk = str(max(non_null_pks))
-
-        deleted_pk_hashes = [h for h in stored_hashes.keys() if h not in live_pk_hashes]
+        seen_pk_hashes: set[bytes] = set()
         to_insert: list[tuple[bytes, Any, tuple[Any, ...], bytes]] = []
         to_update: list[tuple[bytes, Any, tuple[Any, ...], bytes]] = []
+        total_rows = 0
+        max_pk_val: Any = None
+        has_max_pk = False
 
-        for pk_hash, (pk_val, row, row_hash) in scanned_rows.items():
-            if pk_hash not in stored_hashes:
-                to_insert.append((pk_hash, pk_val, row, row_hash))
-            elif stored_hashes[pk_hash][1] != row_hash:
-                to_update.append((pk_hash, pk_val, row, row_hash))
+        for batch in self._iter_mdb_batches(
+            mdb_conn,
+            f"SELECT {mdb_col_refs} FROM {mdb_table_ref}",
+            columns=table.columns,
+        ):
+            for row in batch:
+                pk_val = row[pk_idx]
+                pk_hash = compute_pk_hash((pk_val,))
+                row_hash = compute_row_hash(row)
+                seen_pk_hashes.add(pk_hash)
+                total_rows += 1
+                if not has_max_pk or _pk_sort_key(pk_val) > _pk_sort_key(max_pk_val):
+                    max_pk_val = pk_val
+                    has_max_pk = True
+
+                existing = stored_hashes.get(pk_hash)
+                if existing is None:
+                    to_insert.append((pk_hash, pk_val, row, row_hash))
+                elif existing[1] != row_hash:
+                    to_update.append((pk_hash, pk_val, row, row_hash))
+
+        new_max_pk = str(max_pk_val) if has_max_pk and max_pk_val is not None else prev_max_pk
+        new_reconcile_pk: Any = None
+        deleted_pk_hashes = [h for h in stored_hashes.keys() if h not in seen_pk_hashes]
+
+        if (
+            not deleted_pk_hashes
+            and not to_update
+            and not to_insert
+            and prev_status == "SUCCESS"
+            and prev_row_count == total_rows
+            and prev_max_pk == new_max_pk
+            and prev_reconcile_pk is None
+        ):
+            duration_ms = (time.monotonic() - t0) * 1000.0
+            return TableSyncResult(
+                table=table.name,
+                inserted=0,
+                updated=0,
+                deleted=0,
+                total_rows=total_rows,
+                duration_ms=round(duration_ms, 2),
+            )
 
         q_table = f"public.{quote_ident(table.name)}"
         q_pk = quote_ident(pk_name)
@@ -462,16 +459,6 @@ class PureMirrorReplicator:
             and prev_state[2] == "SUCCESS"
         ):
             duration_ms = (time.monotonic() - t0) * 1000.0
-            pg_conn.execute(
-                text(
-                    """
-                    UPDATE _mdb_rep.table_state
-                    SET last_synced_at = NOW(), last_duration_ms = :dur
-                    WHERE table_name = :t
-                    """
-                ),
-                {"t": table.name, "dur": round(duration_ms, 2)},
-            )
             return TableSyncResult(
                 table=table.name,
                 inserted=0,

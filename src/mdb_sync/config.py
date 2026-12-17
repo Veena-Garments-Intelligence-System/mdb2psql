@@ -35,19 +35,23 @@ class Settings(BaseSettings):
     # Source MDB
     MDB_PATH: str = "./data/raw/Billing.mdb"
     MDB_DRIVER: str = "{Microsoft Access Driver (*.mdb, *.accdb)}"
+    USE_SNAPSHOT_COPY: bool = False
     SNAPSHOT_DIR: str | None = None
-    SNAPSHOT_MODE: str = "auto"  # auto | vss | copy | direct
+    SNAPSHOT_MODE: str = "direct"  # direct | auto | vss | copy
     SNAPSHOT_RETRY_ATTEMPTS: int = 3
     SNAPSHOT_RETRY_DELAY_SECONDS: float = 2.0
 
     def mdb_connection_string(self, mdb_path: str | None = None) -> str:
         path = mdb_path or self.MDB_PATH
-        return f"DRIVER={self.MDB_DRIVER};DBQ={path};"
+        if "MDBTools" in self.MDB_DRIVER:
+            return f"DRIVER={self.MDB_DRIVER};DBQ={path};"
+        return f"DRIVER={self.MDB_DRIVER};DBQ={path};ReadOnly=1;"
 
     # Cross-Node Fencing & Control Plane
     NODE_IDENTITY_PATH: str = "~/.mdb_rep/identity.json"
     NODE_LABEL: str = ""
     LEASE_TTL_SECONDS: int = 60
+    INSTANCE_LOCK_PATH: str = "~/.mdb_rep/mdb_sync.lock"
 
     @property
     def resolved_node_label(self) -> str:
@@ -57,6 +61,8 @@ class Settings(BaseSettings):
     SYNC_DEBOUNCE_MS: int = 500
     MAX_POLL_INTERVAL_SECONDS: float = 10.0
     FORCE_RECONCILE_INTERVAL_SECONDS: float = 60.0
+    FAILURE_BACKOFF_BASE_SECONDS: float = 15.0
+    FAILURE_BACKOFF_MAX_SECONDS: float = 300.0
     RECONCILE_TAIL_WINDOW: int = 5000
     BATCH_SIZE: int = 1000
 
@@ -83,6 +89,7 @@ class Settings(BaseSettings):
     # Health / Metrics HTTP Server
     HEALTH_HOST: str = "0.0.0.0"
     HEALTH_PORT: int = 8000
+    HEALTH_MAX_CONSECUTIVE_FAILURES: int = 3
 
     # Alerting
     SLACK_WEBHOOK_URL: str | None = None
@@ -91,6 +98,8 @@ class Settings(BaseSettings):
     # Logging
     LOG_LEVEL: str = "info"
     LOG_FORMAT: str = "auto"
+    LOG_MAX_BYTES: int = 10 * 1024 * 1024
+    LOG_BACKUP_COUNT: int = 5
 
 
 settings = Settings()

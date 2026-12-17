@@ -22,7 +22,12 @@ from src.mdb_sync.core.fencing import (
 )
 from src.mdb_sync.core.introspector import ensure_pg_schema, introspect_mdb
 from src.mdb_sync.core.replicator import PureMirrorReplicator, TableSyncResult
-from src.mdb_sync.core.snapshot import SnapshotManager, SnapshotTornError, VSSUnavailableError
+from src.mdb_sync.core.snapshot import (
+    InsufficientDiskSpaceError,
+    SnapshotManager,
+    SnapshotTornError,
+    VSSUnavailableError,
+)
 from src.mdb_sync.infrastructure.postgres.database import get_engine, recreate_db_engine
 from src.mdb_sync.logging_config import get_logger
 from src.mdb_sync.utils.circuit_breaker import postgres_breaker
@@ -206,7 +211,10 @@ def _safe_odbc_timestamp_converter(raw_bytes: bytes | bytearray | memoryview | s
 
 def default_open_mdb_readonly(mdb_path: str, mdb_driver: str | None = None) -> Any:
     driver = mdb_driver or settings.MDB_DRIVER
-    conn_str = f"DRIVER={driver};DBQ={mdb_path};"
+    if "MDBTools" in driver:
+        conn_str = f"DRIVER={driver};DBQ={mdb_path};"
+    else:
+        conn_str = f"DRIVER={driver};DBQ={mdb_path};ReadOnly=1;"
     conn = pyodbc.connect(conn_str, readonly=True)
     if "MDBTools" in driver:
         conn.setdecoding(pyodbc.SQL_CHAR, encoding="utf-8")
@@ -272,6 +280,9 @@ class SyncScheduler:
         debounce_ms: int | None = None,
         max_poll_seconds: float | None = None,
         force_reconcile_seconds: float | None = None,
+        use_snapshot_copy: bool | None = None,
+        failure_backoff_base_seconds: float | None = None,
+        failure_backoff_max_seconds: float | None = None,
         snapshot_dir: str | None = None,
         snapshot_mode: str | None = None,
         snapshot_retry_attempts: int | None = None,
@@ -298,6 +309,21 @@ class SyncScheduler:
             force_reconcile_seconds
             if force_reconcile_seconds is not None
             else settings.FORCE_RECONCILE_INTERVAL_SECONDS
+        )
+        self.use_snapshot_copy = (
+            use_snapshot_copy
+            if use_snapshot_copy is not None
+            else settings.USE_SNAPSHOT_COPY
+        )
+        self.failure_backoff_base_seconds = (
+            failure_backoff_base_seconds
+            if failure_backoff_base_seconds is not None
+            else settings.FAILURE_BACKOFF_BASE_SECONDS
+        )
+        self.failure_backoff_max_seconds = (
+            failure_backoff_max_seconds
+            if failure_backoff_max_seconds is not None
+            else settings.FAILURE_BACKOFF_MAX_SECONDS
         )
         self.snapshot_dir = snapshot_dir if snapshot_dir is not None else settings.SNAPSHOT_DIR
         self.snapshot_mode = (
@@ -422,9 +448,10 @@ class SyncScheduler:
                 with SnapshotManager.create_snapshot(
                     self.mdb_path,
                     snapshot_dir=self.snapshot_dir,
-                    mode=self.snapshot_mode,
+                    mode=self.snapshot_mode if self.use_snapshot_copy else "direct",
                     retry_attempts=self.snapshot_retry_attempts,
                     retry_delay_seconds=self.snapshot_retry_delay_seconds,
+                    use_snapshot_copy=self.use_snapshot_copy,
                 ) as snap_path:
                     mdb_conn = self.mdb_conn_factory(snap_path)
                     try:
@@ -477,16 +504,33 @@ class SyncScheduler:
         scheduler_state.last_cycle_status = "SUCCESS"
         scheduler_state.fencing_ok = True
         scheduler_state.tables_synced = len(results)
+        scheduler_state.consecutive_failures = 0
+        scheduler_state.last_error = None
         REPLICATOR_LAST_SYNC_LAG_SECONDS.set(0.0)
         return results
 
+    def _compute_failure_backoff(self, consecutive_failures: int) -> float:
+        base = max(0.0, self.failure_backoff_base_seconds)
+        cap = max(base, self.failure_backoff_max_seconds)
+        if consecutive_failures <= 0 or base <= 0.0:
+            return 0.0
+        return float(min(cap, base * (2 ** (consecutive_failures - 1))))
+
     def start(self) -> None:
-        logger.info("Pure Mirror Replication Scheduler Started", mdb_path=self.mdb_path)
+        logger.info(
+            "Pure Mirror Replication Scheduler Started",
+            mdb_path=self.mdb_path,
+            use_snapshot_copy=self.use_snapshot_copy,
+            snapshot_mode=self.snapshot_mode if self.use_snapshot_copy else "direct",
+        )
         scheduler_state.thread = threading.current_thread()
+        scheduler_state.consecutive_failures = 0
+        scheduler_state.last_error = None
         self._start_watcher()
 
         try:
             first_run = True
+            consecutive_failures = 0
             while not self._stop_event.is_set():
                 try:
                     if not postgres_breaker.is_available():
@@ -496,42 +540,77 @@ class SyncScheduler:
 
                     self.run_once(force=first_run)
                     first_run = False
+                    consecutive_failures = 0
+                    scheduler_state.consecutive_failures = 0
+                    scheduler_state.last_error = None
                 except FencingViolationError:
                     scheduler_state.fencing_ok = False
                     scheduler_state.last_cycle_status = "FENCING_VIOLATION"
                     raise
                 except LeaseConflictError as exc:
+                    consecutive_failures += 1
+                    scheduler_state.consecutive_failures = consecutive_failures
+                    scheduler_state.last_error = str(exc).split("\n")[0]
                     scheduler_state.last_cycle_status = "LEASE_CONFLICT"
-                    logger.warning("Advisory lock held by another worker; backing off", error=str(exc))
-                    self._stop_event.wait(timeout=self.max_poll_seconds)
+                    backoff = self._compute_failure_backoff(consecutive_failures)
+                    logger.warning(
+                        "Advisory lock held by another worker; backing off",
+                        consecutive_failures=consecutive_failures,
+                        backoff_seconds=backoff,
+                        error=str(exc),
+                    )
+                    self._stop_event.wait(timeout=backoff)
                     continue
-                except (pyodbc.Error, SnapshotTornError, VSSUnavailableError) as exc:
+                except (
+                    pyodbc.Error,
+                    SnapshotTornError,
+                    VSSUnavailableError,
+                    InsufficientDiskSpaceError,
+                ) as exc:
+                    consecutive_failures += 1
+                    scheduler_state.consecutive_failures = consecutive_failures
+                    scheduler_state.last_error = str(exc).split("\n")[0]
                     scheduler_state.last_cycle_status = "MDB_ERROR"
+                    backoff = self._compute_failure_backoff(consecutive_failures)
                     logger.error(
                         "MDB snapshot/ODBC operation failed; skipping Postgres pool reset",
+                        consecutive_failures=consecutive_failures,
+                        backoff_seconds=backoff,
                         error=str(exc),
                         exc_info=True,
                     )
-                    self._stop_event.wait(timeout=self.max_poll_seconds)
+                    self._stop_event.wait(timeout=backoff)
                     continue
                 except SQLAlchemyError as exc:
+                    consecutive_failures += 1
+                    scheduler_state.consecutive_failures = consecutive_failures
+                    scheduler_state.last_error = str(exc).split("\n")[0]
                     scheduler_state.last_cycle_status = "FAILED"
+                    backoff = self._compute_failure_backoff(consecutive_failures)
                     logger.error(
                         "PostgreSQL replication error; resetting connection pool",
+                        consecutive_failures=consecutive_failures,
+                        backoff_seconds=backoff,
                         error=str(exc).split("\n")[0],
                         exc_info=True,
                     )
                     recreate_db_engine()
-                    self._stop_event.wait(timeout=self.max_poll_seconds)
+                    self._stop_event.wait(timeout=backoff)
                     continue
                 except Exception as exc:
+                    consecutive_failures += 1
+                    scheduler_state.consecutive_failures = consecutive_failures
+                    scheduler_state.last_error = str(exc).split("\n")[0]
                     scheduler_state.last_cycle_status = "FAILED"
+                    backoff = self._compute_failure_backoff(consecutive_failures)
                     logger.error(
                         "Unexpected replication cycle error",
+                        consecutive_failures=consecutive_failures,
+                        backoff_seconds=backoff,
                         error=str(exc).split("\n")[0],
                         exc_info=True,
                     )
-                    self._stop_event.wait(timeout=self.max_poll_seconds)
+                    self._stop_event.wait(timeout=backoff)
                     continue
 
                 if self._stop_event.is_set():

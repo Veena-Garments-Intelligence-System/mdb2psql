@@ -43,21 +43,27 @@ def configure_logging():
         cache_logger_on_first_use=True,
     )
 
-    # Configure standard logging
+    # Configure standard logging (replace any pre-existing handlers on reconfigure)
     root_logger = logging.getLogger()
     root_logger.setLevel(log_level)
+    for existing_handler in list(root_logger.handlers):
+        root_logger.removeHandler(existing_handler)
+        try:
+            existing_handler.close()
+        except Exception:
+            pass
 
     # 1. Console Handler
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(logging.Formatter("%(message)s"))
     root_logger.addHandler(console_handler)
 
-    # 2. File Handler (Rotating)
-    # Note: Rotation here is by size, but we will also implement age-based cleanup in the scheduler
+    # 2. Rotating File Handler (10 MB max per file, 5 backups by default)
     file_handler = RotatingFileHandler(
-        "logs/app.log", 
-        maxBytes=10*1024*1024, # 10MB
-        backupCount=10
+        "logs/app.log",
+        maxBytes=settings.LOG_MAX_BYTES,
+        backupCount=settings.LOG_BACKUP_COUNT,
+        encoding="utf-8",
     )
     file_handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
     root_logger.addHandler(file_handler)

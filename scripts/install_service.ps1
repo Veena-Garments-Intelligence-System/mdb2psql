@@ -71,6 +71,11 @@ $nssmSettings = @(
     @("AppDirectory", $BASE_DIR),
     @("AppStdout", $LOG_FILE),
     @("AppStderr", $LOG_FILE),
+    @("AppStdoutCreationDisposition", "4"),
+    @("AppStderrCreationDisposition", "4"),
+    @("AppRotateFiles", "1"),
+    @("AppRotateOnline", "1"),
+    @("AppRotateBytes", "10485760"),
     @("Start", $SERVICE_START_TYPE)
 )
 foreach ($pair in $nssmSettings) {

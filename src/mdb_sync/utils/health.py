@@ -23,6 +23,8 @@ class SchedulerState:
     last_cycle_status: str = "UNKNOWN"
     fencing_ok: bool = False
     tables_synced: int = 0
+    consecutive_failures: int = 0
+    last_error: str | None = None
     thread: threading.Thread | None = None
 
 
@@ -66,8 +68,9 @@ def perform_health_checks() -> tuple[bool, dict]:
     mdb_ok, mdb_msg = check_mdb()
     cp_ok, cp_msg = check_control_plane()
     sched_ok = scheduler_state.thread is not None and scheduler_state.thread.is_alive()
+    failures_ok = scheduler_state.consecutive_failures < settings.HEALTH_MAX_CONSECUTIVE_FAILURES
 
-    is_healthy = pg_ok and mdb_ok and sched_ok and scheduler_state.fencing_ok
+    is_healthy = pg_ok and mdb_ok and sched_ok and scheduler_state.fencing_ok and failures_ok
 
     status_data = {
         "status": "UP" if is_healthy else "DOWN",
@@ -78,7 +81,7 @@ def perform_health_checks() -> tuple[bool, dict]:
             "mdb": {"status": "UP" if mdb_ok else "DOWN", "message": mdb_msg},
             "control_plane": {"status": "UP" if cp_ok else "DOWN", "message": cp_msg},
             "scheduler": {
-                "status": "UP" if sched_ok else "DOWN",
+                "status": "UP" if (sched_ok and failures_ok) else "DOWN",
                 "last_cycle_completed_at": (
                     scheduler_state.last_cycle_completed_at.isoformat()
                     if scheduler_state.last_cycle_completed_at
@@ -86,6 +89,8 @@ def perform_health_checks() -> tuple[bool, dict]:
                 ),
                 "last_cycle_status": scheduler_state.last_cycle_status,
                 "tables_synced": scheduler_state.tables_synced,
+                "consecutive_failures": scheduler_state.consecutive_failures,
+                "last_error": scheduler_state.last_error,
             },
         },
     }
@@ -119,7 +124,8 @@ class HealthAndMetricsHandler(BaseHTTPRequestHandler):
         elif self.path == "/readiness":
             pg_ok = check_postgres()
             mdb_ok, _ = check_mdb()
-            is_ready = pg_ok and mdb_ok and scheduler_state.fencing_ok
+            failures_ok = scheduler_state.consecutive_failures < settings.HEALTH_MAX_CONSECUTIVE_FAILURES
+            is_ready = pg_ok and mdb_ok and scheduler_state.fencing_ok and failures_ok
             self.send_response(200 if is_ready else 503)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -130,6 +136,7 @@ class HealthAndMetricsHandler(BaseHTTPRequestHandler):
                         "postgres": "UP" if pg_ok else "DOWN",
                         "mdb": "UP" if mdb_ok else "DOWN",
                         "fencing": "OK" if scheduler_state.fencing_ok else "FAILED",
+                        "consecutive_failures": scheduler_state.consecutive_failures,
                     }
                 ).encode("utf-8")
             )

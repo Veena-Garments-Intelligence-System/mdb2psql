@@ -15,17 +15,24 @@ from sqlalchemy.exc import OperationalError
 from src.mdb_sync import main as main_module
 from src.mdb_sync.config import settings
 from src.mdb_sync.core.fencing import EX_CONFIG, FencingViolationError, NodeFencingManager
+from src.mdb_sync.core.instance_lock import SingleInstanceError, SingleInstanceLock
 from src.mdb_sync.core.introspector import introspect_mdb, map_access_type_to_pg
 from src.mdb_sync.core.replicator import compute_multiset_hash, compute_row_hash
-from src.mdb_sync.core.snapshot import SnapshotManager, SnapshotTornError, VSSUnavailableError
+from src.mdb_sync.core.snapshot import (
+    InsufficientDiskSpaceError,
+    SnapshotManager,
+    SnapshotTornError,
+    VSSUnavailableError,
+)
 from src.mdb_sync.infrastructure.postgres import database as db_module
+from src.mdb_sync.logging_config import configure_logging
 from src.mdb_sync.scheduler.sync_scheduler import (
     SyncScheduler,
     _safe_odbc_timestamp_converter,
     default_open_mdb_readonly,
     register_mdb_codecs,
 )
-from src.mdb_sync.utils.health import HealthAndMetricsHandler, start_health_server, scheduler_state
+from src.mdb_sync.utils.health import HealthAndMetricsHandler, perform_health_checks, start_health_server, scheduler_state
 from src.mdb_sync.utils.metrics import REPLICATOR_FENCING_OK
 from tests.conftest import FakeMDBConnection
 
@@ -636,6 +643,7 @@ def test_scheduler_isolates_pyodbc_error_from_postgres_reset(tmp_path):
         fencing_manager=fencing,
         mdb_path=str(tmp_path / "Billing.mdb"),
         max_poll_seconds=0.01,
+        failure_backoff_base_seconds=0.01,
     )
 
     call_count = 0
@@ -920,5 +928,187 @@ def test_read_indexes_and_periodic_reconcile_on_stale_stat(pg_test_db, tmp_path)
                 text('SELECT "Customer_Name" FROM public."BILL_MASTER" WHERE "Bill_ID" = 99')
             ).scalar()
         assert row99 == "Stale Stat Corp"
+
+
+def test_direct_readonly_odbc_creates_zero_temp_files_and_disk_check(tmp_path):
+    """Verify default direct mode passes ReadOnly=1 without copying, and opt-in copy checks >=2x disk."""
+    mock_pyodbc_conn = MagicMock()
+    with patch("src.mdb_sync.scheduler.sync_scheduler.pyodbc.connect", return_value=mock_pyodbc_conn) as mock_connect:
+        default_open_mdb_readonly(
+            r"D:\PACKING SLIP\Billing.mdb",
+            "{Microsoft Access Driver (*.mdb, *.accdb)}",
+        )
+    mock_connect.assert_called_once_with(
+        r"DRIVER={Microsoft Access Driver (*.mdb, *.accdb)};DBQ=D:\PACKING SLIP\Billing.mdb;ReadOnly=1;",
+        readonly=True,
+    )
+
+    from src.mdb_sync.config import Settings
+
+    default_settings = Settings(_env_file=None)
+    assert default_settings.USE_SNAPSHOT_COPY is False
+    assert default_settings.SNAPSHOT_MODE == "direct"
+    assert settings.USE_SNAPSHOT_COPY is False
+
+    src_mdb = tmp_path / "Billing.mdb"
+    src_mdb.write_bytes(b"X" * 1000)
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir()
+
+    # Direct mode never calls _snapshot_via_vss or _copy_to_temp and creates zero temp files
+    with patch("src.mdb_sync.core.snapshot._snapshot_via_vss") as mock_vss, \
+         patch("src.mdb_sync.core.snapshot._copy_to_temp") as mock_copy:
+        with SnapshotManager.create_snapshot(
+            str(src_mdb),
+            snapshot_dir=str(snap_dir),
+            mode="auto",
+            use_snapshot_copy=False,
+        ) as path:
+            assert path == str(src_mdb)
+    mock_vss.assert_not_called()
+    mock_copy.assert_not_called()
+    assert list(snap_dir.glob("*")) == []
+
+    # Opt-in copy checks free disk space >= 2x source file size before copying
+    with patch("src.mdb_sync.core.snapshot.shutil.disk_usage", return_value=MagicMock(free=1500)):
+        with pytest.raises(InsufficientDiskSpaceError):
+            with SnapshotManager.create_snapshot(
+                str(src_mdb),
+                snapshot_dir=str(snap_dir),
+                mode="copy",
+                use_snapshot_copy=True,
+            ):
+                pass
+    assert list(snap_dir.glob("mdb_rep_snap_*.mdb")) == []
+
+
+def test_noop_sync_zero_postgres_writes_and_normalized_hashing(pg_test_db, tmp_path):
+    """Verify hash normalization avoids false updates and unchanged cycles perform zero Postgres data writes."""
+    from datetime import timezone
+    from sqlalchemy import event
+
+    # 1. Normalization consistency for NULL, Decimal, datetime, and whitespace
+    assert compute_row_hash((None, Decimal("150.2500"), datetime(2026, 11, 1, 10, 30), "  Acme Corp  ")) == (
+        compute_row_hash((None, Decimal("150.25"), datetime(2026, 11, 1, 10, 30, 0, tzinfo=timezone.utc), "Acme Corp"))
+    )
+    assert compute_row_hash((Decimal("0.0000"),)) == compute_row_hash((Decimal("0"),))
+
+    # 2. Full cycle followed by no-op forced cycle must issue zero INSERT/UPDATE/DELETE to PG
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"noop-v1")
+    identity_file = tmp_path / "identity.json"
+
+    fake_mdb = _build_sample_mdb()
+    fencing = NodeFencingManager(pg_engine, str(identity_file), "node-noop", lease_ttl_seconds=60)
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        batch_size=1,  # Exercises streaming cursor.fetchmany() across multiple batches
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        first_res = scheduler.run_once(force=True)
+        assert any(r.inserted > 0 for r in first_res)
+
+        write_stmts: list[str] = []
+
+        def _before_exec(conn, cursor, statement, parameters, context, executemany):
+            upper = statement.lstrip().upper()
+            if upper.startswith(("INSERT", "UPDATE", "DELETE")) and "_mdb_rep.node_identity" not in statement:
+                write_stmts.append(statement)
+
+        event.listen(pg_engine, "before_cursor_execute", _before_exec)
+        try:
+            noop_res = scheduler.run_once(force=True)
+        finally:
+            event.remove(pg_engine, "before_cursor_execute", _before_exec)
+
+        assert all(r.inserted == 0 and r.updated == 0 and r.deleted == 0 for r in noop_res)
+        assert write_stmts == []
+
+
+def test_single_instance_lock_exponential_backoff_health_and_log_rotation(tmp_path, monkeypatch):
+    """Verify single-instance lock, 15s->30s->60s->120s->300s backoff, /health degradation, and log rotation."""
+    # 1. Single-instance lock prevents concurrent duplicate startup
+    lock_file = tmp_path / "mdb_sync.lock"
+    lock1 = SingleInstanceLock(str(lock_file))
+    lock2 = SingleInstanceLock(str(lock_file))
+    lock1.acquire()
+    try:
+        with pytest.raises(SingleInstanceError):
+            lock2.acquire()
+    finally:
+        lock1.release()
+    # Released cleanly -> re-acquirable
+    lock2.acquire()
+    lock2.release()
+
+    # 2. RotatingFileHandler configured at 10MB / 5 backups
+    monkeypatch.chdir(tmp_path)
+    configure_logging()
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    rotating_handlers = [h for h in logging.getLogger().handlers if isinstance(h, RotatingFileHandler)]
+    assert len(rotating_handlers) == 1
+    assert rotating_handlers[0].maxBytes == 10 * 1024 * 1024
+    assert rotating_handlers[0].backupCount == 5
+
+    # 3. Exponential failure backoff schedule & health check degradation
+    fencing = MagicMock()
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(tmp_path / "Billing.mdb"),
+        failure_backoff_base_seconds=15.0,
+        failure_backoff_max_seconds=300.0,
+    )
+    assert [scheduler._compute_failure_backoff(n) for n in range(1, 7)] == [
+        15.0,
+        30.0,
+        60.0,
+        120.0,
+        240.0,
+        300.0,
+    ]
+
+    waited: list[float] = []
+    attempts = 0
+
+    def failing_run_once(force=False):
+        nonlocal attempts
+        attempts += 1
+        raise pyodbc.Error("HY000", "Transient Access error")
+
+    def fake_wait(timeout=None):
+        waited.append(timeout)
+        if len(waited) >= 6:
+            scheduler._stop_event.set()
+            return True
+        return False
+
+    scheduler.run_once = failing_run_once  # type: ignore[method-assign]
+    scheduler._stop_event.wait = fake_wait  # type: ignore[method-assign]
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.postgres_breaker.is_available", return_value=True):
+        scheduler.start()
+
+    assert waited == [15.0, 30.0, 60.0, 120.0, 240.0, 300.0]
+    assert scheduler_state.consecutive_failures == 6
+
+    with patch("src.mdb_sync.utils.health.check_postgres", return_value=True), \
+         patch("src.mdb_sync.utils.health.check_mdb", return_value=(True, "OK")), \
+         patch("src.mdb_sync.utils.health.check_control_plane", return_value=(True, "3 tracked tables")), \
+         patch.object(scheduler_state, "thread", MagicMock(is_alive=MagicMock(return_value=True))), \
+         patch.object(scheduler_state, "fencing_ok", True):
+        is_healthy, payload = perform_health_checks()
+    assert is_healthy is False
+    assert payload["status"] == "DOWN"
+    assert payload["components"]["scheduler"]["consecutive_failures"] == 6
+    scheduler_state.consecutive_failures = 0
+    scheduler_state.last_error = None
 
 

@@ -1213,3 +1213,45 @@ async def test_single_instance_lock_exponential_backoff_health_and_log_rotation(
     scheduler_state.task = None
 
 
+def test_introspect_mdb_raises_on_empty_user_catalog() -> None:
+    import os
+    from types import SimpleNamespace
+    from typing import Any
+
+    from src.mdb_sync.core.introspector import introspect_mdb
+    from src.mdb_sync.scheduler.sync_scheduler import default_open_mdb_readonly
+
+    # 1. Truly empty MDB (0 tables returned) must raise rather than silently succeeding
+    empty_conn = FakeMDBConnection()
+    with pytest.raises(RuntimeError, match="Introspected 0 user tables"):
+        introspect_mdb(empty_conn, mdb_path="D:/PACKING SLIP/Billing.mdb", is_mdbtools=False)
+
+    # 2. Non-TABLE entries (system tables / linked tables) must not silently pass as empty sync
+    fake_rows = [
+        SimpleNamespace(table_name="MSysObjects", table_type="SYSTEM TABLE"),
+        SimpleNamespace(table_name="BILL_MASTER", table_type="LINK"),
+    ]
+    non_table_cursor = MagicMock()
+    non_table_cursor.tables.return_value = fake_rows
+    non_table_conn = MagicMock()
+    non_table_conn.cursor.return_value = non_table_cursor
+    with pytest.raises(RuntimeError, match="Introspected 0 user tables"):
+        introspect_mdb(non_table_conn, mdb_path="D:/PACKING SLIP/Billing.mdb", is_mdbtools=False)
+
+    # 3. Verify Windows-style DBQ path is normalized before passing to pyodbc.connect
+    captured: dict[str, Any] = {}
+
+    def fake_connect(conn_str: str, **kwargs: Any) -> MagicMock:
+        captured["conn_str"] = conn_str
+        captured["kwargs"] = kwargs
+        return MagicMock()
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.pyodbc.connect", side_effect=fake_connect):
+        default_open_mdb_readonly("D:/PACKING SLIP//Billing.mdb", "{Microsoft Access Driver (*.mdb, *.accdb)}")
+
+    expected_path = os.path.normpath("D:/PACKING SLIP//Billing.mdb")
+    assert f"DBQ={expected_path};ReadOnly=1;" in captured["conn_str"]
+    assert captured["kwargs"].get("readonly") is True
+
+
+

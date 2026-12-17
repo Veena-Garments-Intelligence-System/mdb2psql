@@ -212,10 +212,11 @@ def _safe_odbc_timestamp_converter(raw_bytes: bytes | bytearray | memoryview | s
 
 def default_open_mdb_readonly(mdb_path: str, mdb_driver: str | None = None) -> Any:
     driver = mdb_driver or settings.MDB_DRIVER
+    dbq_path = os.path.normpath(mdb_path)
     if "MDBTools" in driver:
-        conn_str = f"DRIVER={driver};DBQ={mdb_path};"
+        conn_str = f"DRIVER={driver};DBQ={dbq_path};"
     else:
-        conn_str = f"DRIVER={driver};DBQ={mdb_path};ReadOnly=1;"
+        conn_str = f"DRIVER={driver};DBQ={dbq_path};ReadOnly=1;"
     conn = pyodbc.connect(conn_str, readonly=True)
     if "MDBTools" in driver:
         conn.setdecoding(pyodbc.SQL_CHAR, encoding="utf-8")
@@ -483,6 +484,13 @@ class SyncScheduler:
             scheduler_state.fencing_ok = True
             return []
 
+        logger.info(
+            "Starting MDB replication cycle",
+            mdb_path=self.mdb_path,
+            force=force,
+            stat_changed=changed,
+            reconcile_due=reconcile_due,
+        )
         self.fencing_manager.engine = get_engine()
         await self.fencing_manager.verify_or_bootstrap(self.mdb_path)
         scheduler_state.fencing_ok = True
@@ -509,10 +517,16 @@ class SyncScheduler:
                             mdb_path=snap_path,
                             is_mdbtools=is_mdbtools,
                         )
+                        logger.info("MDB schema introspected", tables=len(catalog))
                         entered_sync = True
                         async with self.fencing_manager.cycle_guard(self.mdb_path, catalog=catalog):
                             async with get_engine().begin() as pg_conn:
-                                await ensure_pg_schema(pg_conn, catalog)
+                                schema_res = await ensure_pg_schema(pg_conn, catalog)
+                            logger.info(
+                                "PostgreSQL schema verified",
+                                tables_created=schema_res["tables_created"],
+                                columns_added=schema_res["columns_added"],
+                            )
 
                             replicator = PureMirrorReplicator(
                                 engine=get_engine(),
@@ -556,6 +570,13 @@ class SyncScheduler:
         scheduler_state.consecutive_failures = 0
         scheduler_state.last_error = None
         REPLICATOR_LAST_SYNC_LAG_SECONDS.set(0.0)
+        logger.info(
+            "MDB replication cycle completed",
+            tables=len(results),
+            inserted=sum(r.inserted for r in results),
+            updated=sum(r.updated for r in results),
+            deleted=sum(r.deleted for r in results),
+        )
         return results
 
     def _compute_failure_backoff(self, consecutive_failures: int) -> float:

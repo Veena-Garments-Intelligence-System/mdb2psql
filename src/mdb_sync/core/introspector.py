@@ -154,6 +154,10 @@ def _list_user_tables(cursor: Any, mdb_path: str | None, is_mdbtools: bool) -> l
         # Never pass tableType="TABLE" to libmdbodbc — causes "Column TABLE_TYPE lost"
         raw_tables = cursor.tables()
         rows = raw_tables.fetchall() if hasattr(raw_tables, "fetchall") else list(raw_tables)
+        type_counts: dict[str, int] = {}
+        for row in rows:
+            ttype = str(_row_attr(row, "table_type", 3) or "<NULL>")
+            type_counts[ttype] = type_counts.get(ttype, 0) + 1
         tables = {
             str(_row_attr(row, "table_name", 2))
             for row in rows
@@ -162,7 +166,24 @@ def _list_user_tables(cursor: Any, mdb_path: str | None, is_mdbtools: bool) -> l
                 _row_attr(row, "table_type", 3),
             )
         }
-        return sorted(tables)
+        sorted_tables = sorted(tables)
+        logger.info(
+            "Listed MDB tables via ODBC",
+            raw_rows=len(rows),
+            user_tables=len(sorted_tables),
+            table_types=type_counts,
+        )
+        if not sorted_tables and rows:
+            sample = [
+                (_row_attr(r, "table_name", 2), _row_attr(r, "table_type", 3))
+                for r in rows[:10]
+            ]
+            logger.error(
+                "ODBC cursor.tables() returned rows but zero matched user TABLE filter",
+                table_types=type_counts,
+                sample=sample,
+            )
+        return sorted_tables
     except pyodbc.Error as exc:
         if not is_mdbtools or not mdb_path:
             raise
@@ -463,6 +484,11 @@ def introspect_mdb(
                     columns=columns,
                     pk_columns=pk_cols,
                 )
+            )
+        if not catalog:
+            raise RuntimeError(
+                f"Introspected 0 user tables from MDB ({mdb_path or 'unknown'}); "
+                "refusing to mark empty sync as SUCCESS"
             )
         return catalog
     finally:

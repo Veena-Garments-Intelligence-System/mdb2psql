@@ -109,7 +109,7 @@ class Settings(BaseSettings):
     SNAPSHOT_RETRY_DELAY_SECONDS: float = 2.0
 
     def mdb_connection_string(self, mdb_path: str | None = None) -> str:
-        path = mdb_path or self.MDB_PATH
+        path = os.path.normpath(mdb_path or self.MDB_PATH)
         if "MDBTools" in self.MDB_DRIVER:
             return f"DRIVER={self.MDB_DRIVER};DBQ={path};"
         return f"DRIVER={self.MDB_DRIVER};DBQ={path};ReadOnly=1;"

@@ -1,14 +1,14 @@
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 import tempfile
 import uuid
-from typing import Any, Iterator
+from typing import Any, AsyncIterator
 
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from src.mdb_sync.logging_config import get_logger
 from src.mdb_sync.utils.metrics import REPLICATOR_FENCING_OK
@@ -145,7 +145,7 @@ class NodeFencingManager:
 
     def __init__(
         self,
-        engine: Engine,
+        engine: AsyncEngine,
         identity_path: str,
         node_label: str,
         lease_ttl_seconds: int = 60,
@@ -155,9 +155,9 @@ class NodeFencingManager:
         self.node_label = node_label
         self.lease_ttl_seconds = lease_ttl_seconds
 
-    def _bootstrap_control_plane_ddl(self, conn, identity: NodeIdentity) -> None:
-        conn.execute(text("CREATE SCHEMA IF NOT EXISTS _mdb_rep"))
-        conn.execute(
+    async def _bootstrap_control_plane_ddl(self, conn: AsyncConnection, identity: NodeIdentity) -> None:
+        await conn.execute(text("CREATE SCHEMA IF NOT EXISTS _mdb_rep"))
+        await conn.execute(
             text(
                 """
                 CREATE TABLE IF NOT EXISTS _mdb_rep.node_identity (
@@ -172,7 +172,7 @@ class NodeFencingManager:
                 """
             )
         )
-        conn.execute(
+        await conn.execute(
             text(
                 """
                 CREATE TABLE IF NOT EXISTS _mdb_rep.table_state (
@@ -191,7 +191,7 @@ class NodeFencingManager:
                 """
             )
         )
-        conn.execute(
+        await conn.execute(
             text(
                 """
                 CREATE TABLE IF NOT EXISTS _mdb_rep.row_hashes (
@@ -204,7 +204,7 @@ class NodeFencingManager:
                 """
             )
         )
-        conn.execute(
+        await conn.execute(
             text(
                 """
                 INSERT INTO _mdb_rep.node_identity (
@@ -215,7 +215,7 @@ class NodeFencingManager:
                     :node_id,
                     :node_label,
                     :mdb_fingerprint,
-                    NOW() + make_interval(secs => :ttl)
+                    NOW() + make_interval(secs => CAST(:ttl AS double precision))
                 )
                 ON CONFLICT (singleton_id) DO NOTHING
                 """
@@ -228,28 +228,32 @@ class NodeFencingManager:
             },
         )
 
-    def _verify_or_bootstrap_on_conn(self, conn, identity: NodeIdentity) -> None:
-        exists = conn.execute(
-            text(
-                """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM information_schema.tables
-                    WHERE table_schema = '_mdb_rep'
-                      AND table_name = 'node_identity'
+    async def _verify_or_bootstrap_on_conn(self, conn: AsyncConnection, identity: NodeIdentity) -> None:
+        exists = (
+            await conn.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM information_schema.tables
+                        WHERE table_schema = '_mdb_rep'
+                          AND table_name = 'node_identity'
+                    )
+                    """
                 )
-                """
             )
         ).scalar()
 
         if exists:
-            row = conn.execute(
-                text(
-                    """
-                    SELECT node_id, node_label, lease_expires_at
-                    FROM _mdb_rep.node_identity
-                    WHERE singleton_id = 1
-                    """
+            row = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT node_id, node_label, lease_expires_at
+                        FROM _mdb_rep.node_identity
+                        WHERE singleton_id = 1
+                        """
+                    )
                 )
             ).fetchone()
 
@@ -268,13 +272,13 @@ class NodeFencingManager:
                         f"Database bound to node_id={db_node_id}, refusing local node_id={identity.node_id}"
                     )
 
-                conn.execute(
+                await conn.execute(
                     text(
                         """
                         UPDATE _mdb_rep.node_identity
                         SET node_label = :node_label,
                             mdb_fingerprint = :mdb_fingerprint,
-                            lease_expires_at = NOW() + make_interval(secs => :ttl),
+                            lease_expires_at = NOW() + make_interval(secs => CAST(:ttl AS double precision)),
                             updated_at = NOW()
                         WHERE singleton_id = 1
                         """
@@ -285,95 +289,101 @@ class NodeFencingManager:
                         "ttl": self.lease_ttl_seconds,
                     },
                 )
-                conn.commit()
+                await conn.commit()
                 REPLICATOR_FENCING_OK.set(1)
                 return
 
-        self._bootstrap_control_plane_ddl(conn, identity)
-        conn.commit()
+        await self._bootstrap_control_plane_ddl(conn, identity)
+        await conn.commit()
         REPLICATOR_FENCING_OK.set(1)
 
-    def verify_or_bootstrap(self, mdb_path: str, catalog: list[Any] | None = None) -> NodeIdentity:
+    async def verify_or_bootstrap(self, mdb_path: str, catalog: list[Any] | None = None) -> NodeIdentity:
         """Verifies node fencing under pg_try_advisory_lock or bootstraps _mdb_rep on an empty DB."""
         fingerprint = compute_mdb_fingerprint(mdb_path, catalog)
         identity = load_or_create_local_identity(self.identity_path, self.node_label, fingerprint)
 
-        with self.engine.connect() as conn:
-            acquired = conn.execute(
-                text("SELECT pg_try_advisory_lock(:lock_id)"),
-                {"lock_id": FENCING_ADVISORY_LOCK_ID},
+        async with self.engine.connect() as conn:
+            acquired = (
+                await conn.execute(
+                    text("SELECT pg_try_advisory_lock(:lock_id)"),
+                    {"lock_id": FENCING_ADVISORY_LOCK_ID},
+                )
             ).scalar()
             if not acquired:
                 raise LeaseConflictError("Failed to acquire _mdb_rep advisory lock")
             try:
-                self._verify_or_bootstrap_on_conn(conn, identity)
+                await self._verify_or_bootstrap_on_conn(conn, identity)
             finally:
                 try:
-                    conn.rollback()
-                    conn.execute(
+                    await conn.rollback()
+                    await conn.execute(
                         text("SELECT pg_advisory_unlock(:lock_id)"),
                         {"lock_id": FENCING_ADVISORY_LOCK_ID},
                     )
-                    conn.commit()
+                    await conn.commit()
                 except Exception:
                     pass
         return identity
 
-    @contextmanager
-    def cycle_guard(self, mdb_path: str, catalog: list[Any] | None = None) -> Iterator[NodeIdentity]:
+    @asynccontextmanager
+    async def cycle_guard(self, mdb_path: str, catalog: list[Any] | None = None) -> AsyncIterator[NodeIdentity]:
         """Holds the PostgreSQL advisory lock across an entire replication cycle and renews lease."""
         fingerprint = compute_mdb_fingerprint(mdb_path, catalog)
         identity = load_or_create_local_identity(self.identity_path, self.node_label, fingerprint)
 
-        with self.engine.connect() as guard_conn:
-            acquired = guard_conn.execute(
-                text("SELECT pg_try_advisory_lock(:lock_id)"),
-                {"lock_id": FENCING_ADVISORY_LOCK_ID},
+        async with self.engine.connect() as guard_conn:
+            acquired = (
+                await guard_conn.execute(
+                    text("SELECT pg_try_advisory_lock(:lock_id)"),
+                    {"lock_id": FENCING_ADVISORY_LOCK_ID},
+                )
             ).scalar()
             if not acquired:
                 raise LeaseConflictError("Another replicator instance holds the advisory lock")
 
             try:
-                self._verify_or_bootstrap_on_conn(guard_conn, identity)
+                await self._verify_or_bootstrap_on_conn(guard_conn, identity)
                 yield identity
-                self._renew_lease_on_conn(guard_conn, identity)
+                await self._renew_lease_on_conn(guard_conn, identity)
             finally:
                 try:
-                    guard_conn.rollback()
-                    guard_conn.execute(
+                    await guard_conn.rollback()
+                    await guard_conn.execute(
                         text("SELECT pg_advisory_unlock(:lock_id)"),
                         {"lock_id": FENCING_ADVISORY_LOCK_ID},
                     )
-                    guard_conn.commit()
+                    await guard_conn.commit()
                 except Exception:
                     pass
 
-    def _renew_lease_on_conn(self, conn, identity: NodeIdentity) -> None:
-        row = conn.execute(
-            text("SELECT node_id FROM _mdb_rep.node_identity WHERE singleton_id = 1")
+    async def _renew_lease_on_conn(self, conn: AsyncConnection, identity: NodeIdentity) -> None:
+        row = (
+            await conn.execute(
+                text("SELECT node_id FROM _mdb_rep.node_identity WHERE singleton_id = 1")
+            )
         ).fetchone()
         if row is None or row[0] != identity.node_id:
             REPLICATOR_FENCING_OK.set(0)
             raise FencingViolationError("Node identity ownership lost or modified during cycle")
 
-        conn.execute(
+        await conn.execute(
             text(
                 """
                 UPDATE _mdb_rep.node_identity
-                SET lease_expires_at = NOW() + make_interval(secs => :ttl),
+                SET lease_expires_at = NOW() + make_interval(secs => CAST(:ttl AS double precision)),
                     updated_at = NOW()
                 WHERE singleton_id = 1
                 """
             ),
             {"ttl": self.lease_ttl_seconds},
         )
-        conn.commit()
+        await conn.commit()
         REPLICATOR_FENCING_OK.set(1)
 
-    def renew_lease(self, mdb_path: str) -> NodeIdentity:
+    async def renew_lease(self, mdb_path: str) -> NodeIdentity:
         """Verifies fencing ownership and renews lease_expires_at."""
         fingerprint = compute_mdb_fingerprint(mdb_path)
         identity = load_or_create_local_identity(self.identity_path, self.node_label, fingerprint)
-        with self.engine.connect() as conn:
-            self._verify_or_bootstrap_on_conn(conn, identity)
+        async with self.engine.connect() as conn:
+            await self._verify_or_bootstrap_on_conn(conn, identity)
         return identity

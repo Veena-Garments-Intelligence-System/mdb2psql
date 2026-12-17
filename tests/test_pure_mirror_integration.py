@@ -1,11 +1,11 @@
+import asyncio
 import codecs
 from datetime import datetime
 from decimal import Decimal
 import json
 import os
 import struct
-import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pyodbc
 import pytest
@@ -13,7 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from src.mdb_sync import main as main_module
-from src.mdb_sync.config import settings
+from src.mdb_sync.config import Settings, settings
 from src.mdb_sync.core.fencing import EX_CONFIG, FencingViolationError, NodeFencingManager
 from src.mdb_sync.core.instance_lock import SingleInstanceError, SingleInstanceLock
 from src.mdb_sync.core.introspector import introspect_mdb, map_access_type_to_pg
@@ -32,7 +32,7 @@ from src.mdb_sync.scheduler.sync_scheduler import (
     default_open_mdb_readonly,
     register_mdb_codecs,
 )
-from src.mdb_sync.utils.health import HealthAndMetricsHandler, perform_health_checks, start_health_server, scheduler_state
+from src.mdb_sync.utils.health import perform_health_checks, scheduler_state, start_health_server
 from src.mdb_sync.utils.metrics import REPLICATOR_FENCING_OK
 from tests.conftest import FakeMDBConnection
 
@@ -158,7 +158,8 @@ def test_lossless_access_to_postgres_type_mapping():
     assert map_access_type_to_pg("LONGBINARY") == "BYTEA"
 
 
-def test_empty_db_bootstrap(pg_test_db, tmp_path):
+@pytest.mark.asyncio
+async def test_empty_db_bootstrap(pg_test_db, tmp_path):
     """Test 1: Cold start creates _mdb_rep and exact-cased public tables matching Access schema and data."""
     pg_engine, _ = pg_test_db
     mdb_file = tmp_path / "Billing.mdb"
@@ -176,40 +177,46 @@ def test_empty_db_bootstrap(pg_test_db, tmp_path):
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        results = scheduler.run_once(force=True)
+        results = await scheduler.run_once(force=True)
 
     assert len(results) == 3
 
-    with pg_engine.connect() as conn:
+    async with pg_engine.connect() as conn:
         # Verify _mdb_rep control-plane tables exist
         rep_tables = {
             r[0]
-            for r in conn.execute(
-                text(
-                    "SELECT table_name FROM information_schema.tables WHERE table_schema = '_mdb_rep'"
+            for r in (
+                await conn.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables WHERE table_schema = '_mdb_rep'"
+                    )
                 )
-            )
+            ).fetchall()
         }
         assert rep_tables == {"node_identity", "table_state", "row_hashes"}
 
         # Verify MSysObjects excluded and exact case-sensitive table names in public
         pub_tables = {
             r[0]
-            for r in conn.execute(
-                text(
-                    "SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+            for r in (
+                await conn.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+                    )
                 )
-            )
+            ).fetchall()
         }
         assert pub_tables == {"BILL_MASTER", "Bill_Detail", "Composite_Items"}
 
         # Verify exact column names, types, and ZERO synthetic metadata columns
-        cols = conn.execute(
-            text(
-                "SELECT column_name, data_type FROM information_schema.columns "
-                "WHERE table_schema = 'public' AND table_name = 'BILL_MASTER' "
-                "ORDER BY ordinal_position"
+        cols = (
+            await conn.execute(
+                text(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'BILL_MASTER' "
+                    "ORDER BY ordinal_position"
+                )
             )
         ).fetchall()
         assert cols == [
@@ -230,10 +237,12 @@ def test_empty_db_bootstrap(pg_test_db, tmp_path):
         # Verify exact unmodified raw data (including leading/trailing spaces & mixed case)
         bill_rows = [
             (*r[:-1], bytes(r[-1]) if r[-1] is not None else None)
-            for r in conn.execute(
-                text(
-                    'SELECT "Bill_ID", "Customer_Name", "Fright", "Rate", "Short_Code", "BILL_DATE", "is_Ok", "Raw_Blob" '
-                    'FROM public."BILL_MASTER" ORDER BY "Bill_ID"'
+            for r in (
+                await conn.execute(
+                    text(
+                        'SELECT "Bill_ID", "Customer_Name", "Fright", "Rate", "Short_Code", "BILL_DATE", "is_Ok", "Raw_Blob" '
+                        'FROM public."BILL_MASTER" ORDER BY "Bill_ID"'
+                    )
                 )
             ).fetchall()
         ]
@@ -261,16 +270,19 @@ def test_empty_db_bootstrap(pg_test_db, tmp_path):
         ]
 
         # Verify keyless table preserved exact duplicate rows
-        detail_rows = conn.execute(
-            text('SELECT "Bill_ID", "LR_Id", "Item_Name", "Qty" FROM public."Bill_Detail"')
+        detail_rows = (
+            await conn.execute(
+                text('SELECT "Bill_ID", "LR_Id", "Item_Name", "Qty" FROM public."Bill_Detail"')
+            )
         ).fetchall()
         assert len(detail_rows) == 3
         assert detail_rows.count((1, 10, "Widget A", Decimal("5.0000"))) == 2
 
 
-def test_cross_node_fencing_exit_78(pg_test_db, tmp_path):
+@pytest.mark.asyncio
+async def test_cross_node_fencing_exit_78(pg_test_db, tmp_path):
     """Test 2: Starting Node B against Node A's Postgres DB exits with 78 and leaves Node A's data untouched."""
-    pg_engine, test_db_url = pg_test_db
+    pg_engine, _ = pg_test_db
     mdb_file = tmp_path / "Billing.mdb"
     _touch_mdb_file(str(mdb_file), b"mdb-node-a")
     identity_a_path = tmp_path / "node_a" / "identity.json"
@@ -287,7 +299,7 @@ def test_cross_node_fencing_exit_78(pg_test_db, tmp_path):
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        scheduler_a.run_once(force=True)
+        await scheduler_a.run_once(force=True)
 
     node_a_id = json.loads(identity_a_path.read_text(encoding="utf-8"))["node_id"]
 
@@ -297,11 +309,11 @@ def test_cross_node_fencing_exit_78(pg_test_db, tmp_path):
     fencing_b = NodeFencingManager(pg_engine, str(identity_b_path), "node-b", lease_ttl_seconds=60)
 
     with pytest.raises(FencingViolationError):
-        fencing_b.verify_or_bootstrap(str(mdb_b_file))
+        await fencing_b.verify_or_bootstrap(str(mdb_b_file))
 
     assert REPLICATOR_FENCING_OK._value.get() == 0.0
 
-    # Verify main() entrypoint exits with exact code 78 (EX_CONFIG)
+    # Verify async_main() entrypoint exits with exact code 78 (EX_CONFIG)
     scheduler_b = SyncScheduler(
         fencing_manager=fencing_b,
         mdb_path=str(mdb_b_file),
@@ -309,28 +321,34 @@ def test_cross_node_fencing_exit_78(pg_test_db, tmp_path):
         mdb_conn_factory=lambda _snap: _build_sample_mdb(),
         snapshot_dir=str(tmp_path / "snaps_b"),
     )
+    mock_srv = MagicMock()
+    mock_srv.close = MagicMock()
+    mock_srv.wait_closed = AsyncMock()
     with patch("src.mdb_sync.main.configure_logging"), \
-         patch("src.mdb_sync.main.start_health_server"), \
-         patch("src.mdb_sync.main.init_db"), \
-         patch("src.mdb_sync.main.dispose_engine"), \
+         patch("src.mdb_sync.main.start_health_server", AsyncMock(return_value=mock_srv)), \
+         patch("src.mdb_sync.main.init_db", AsyncMock()), \
+         patch("src.mdb_sync.main.dispose_engine", AsyncMock()), \
          patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine), \
          patch("src.mdb_sync.main.SyncScheduler", return_value=scheduler_b), \
          pytest.raises(SystemExit) as exit_info:
-        main_module.main()
+        await main_module.async_main()
 
     assert exit_info.value.code == EX_CONFIG
 
     # Confirm Node A's node_identity and public data were untouched
-    with pg_engine.connect() as conn:
-        db_node_id = conn.execute(
-            text("SELECT node_id FROM _mdb_rep.node_identity WHERE singleton_id = 1")
+    async with pg_engine.connect() as conn:
+        db_node_id = (
+            await conn.execute(
+                text("SELECT node_id FROM _mdb_rep.node_identity WHERE singleton_id = 1")
+            )
         ).scalar()
         assert db_node_id == node_a_id
-        bill_count = conn.execute(text('SELECT COUNT(*) FROM public."BILL_MASTER"')).scalar()
+        bill_count = (await conn.execute(text('SELECT COUNT(*) FROM public."BILL_MASTER"'))).scalar()
         assert bill_count == 2
 
 
-def test_pure_mirror_fidelity_crud_and_schema_evolution(pg_test_db, tmp_path):
+@pytest.mark.asyncio
+async def test_pure_mirror_fidelity_crud_and_schema_evolution(pg_test_db, tmp_path):
     """Test 3: Inserts, updates, hard deletes, and newly added columns replicate 1:1 into public."""
     pg_engine, _ = pg_test_db
     mdb_file = tmp_path / "Billing.mdb"
@@ -348,7 +366,7 @@ def test_pure_mirror_fidelity_crud_and_schema_evolution(pg_test_db, tmp_path):
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        scheduler.run_once(force=True)
+        await scheduler.run_once(force=True)
 
         # Mutate Access schema and rows:
         # 1. BILL_MASTER (keyed): add column, insert row 3, update row 1, hard delete row 2
@@ -376,14 +394,16 @@ def test_pure_mirror_fidelity_crud_and_schema_evolution(pg_test_db, tmp_path):
         fake_mdb.exec_write('INSERT INTO "Composite_Items" VALUES (30, 3, \'third\')')
 
         _touch_mdb_file(str(mdb_file), b"mdb-mutated-v2")
-        scheduler.run_once()
+        await scheduler.run_once()
 
-    with pg_engine.connect() as conn:
+    async with pg_engine.connect() as conn:
         # Verify additive column + exact CRUD in BILL_MASTER
-        bm_rows = conn.execute(
-            text(
-                'SELECT "Bill_ID", "Customer_Name", "Fright", "is_Ok", "Transport_Ref" '
-                'FROM public."BILL_MASTER" ORDER BY "Bill_ID"'
+        bm_rows = (
+            await conn.execute(
+                text(
+                    'SELECT "Bill_ID", "Customer_Name", "Fright", "is_Ok", "Transport_Ref" '
+                    'FROM public."BILL_MASTER" ORDER BY "Bill_ID"'
+                )
             )
         ).fetchall()
         assert bm_rows == [
@@ -392,16 +412,20 @@ def test_pure_mirror_fidelity_crud_and_schema_evolution(pg_test_db, tmp_path):
         ]
 
         # Row 2 must also be removed from _mdb_rep.row_hashes
-        bm_hash_count = conn.execute(
-            text("SELECT COUNT(*) FROM _mdb_rep.row_hashes WHERE table_name = 'BILL_MASTER'")
+        bm_hash_count = (
+            await conn.execute(
+                text("SELECT COUNT(*) FROM _mdb_rep.row_hashes WHERE table_name = 'BILL_MASTER'")
+            )
         ).scalar()
         assert bm_hash_count == 2
 
         # Verify keyless multiset mirror + additive column in Bill_Detail
-        bd_rows = conn.execute(
-            text(
-                'SELECT "Bill_ID", "LR_Id", "Item_Name", "Qty", "HSN_Code" '
-                'FROM public."Bill_Detail" ORDER BY "Bill_ID"'
+        bd_rows = (
+            await conn.execute(
+                text(
+                    'SELECT "Bill_ID", "LR_Id", "Item_Name", "Qty", "HSN_Code" '
+                    'FROM public."Bill_Detail" ORDER BY "Bill_ID"'
+                )
             )
         ).fetchall()
         assert bd_rows == [
@@ -411,8 +435,10 @@ def test_pure_mirror_fidelity_crud_and_schema_evolution(pg_test_db, tmp_path):
         ]
 
         # Verify composite PK mirror
-        comp_rows = conn.execute(
-            text('SELECT "LR_Id", "Bill_ID", "Note" FROM public."Composite_Items" ORDER BY "LR_Id", "Bill_ID"')
+        comp_rows = (
+            await conn.execute(
+                text('SELECT "LR_Id", "Bill_ID", "Note" FROM public."Composite_Items" ORDER BY "LR_Id", "Bill_ID"')
+            )
         ).fetchall()
         assert comp_rows == [
             (10, 1, "edited"),
@@ -420,7 +446,8 @@ def test_pure_mirror_fidelity_crud_and_schema_evolution(pg_test_db, tmp_path):
         ]
 
 
-def test_mdbtools_unordered_scan_deterministic(pg_test_db, tmp_path):
+@pytest.mark.asyncio
+async def test_mdbtools_unordered_scan_deterministic(pg_test_db, tmp_path):
     """Verify MDBTools mode sorts unordered scans in Python and computes true max_pk."""
     pg_engine, _ = pg_test_db
     mdb_file = tmp_path / "Billing.mdb"
@@ -438,7 +465,7 @@ def test_mdbtools_unordered_scan_deterministic(pg_test_db, tmp_path):
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        scheduler.run_once(force=True)
+        await scheduler.run_once(force=True)
 
         fake_mdb.exec_write(
             'INSERT INTO "BILL_MASTER" VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -446,22 +473,27 @@ def test_mdbtools_unordered_scan_deterministic(pg_test_db, tmp_path):
         )
         fake_mdb.exec_write('DELETE FROM "BILL_MASTER" WHERE "Bill_ID" = 1')
         _touch_mdb_file(str(mdb_file), b"mdbtools-v2")
-        scheduler.run_once()
+        await scheduler.run_once()
 
-    with pg_engine.connect() as conn:
+    async with pg_engine.connect() as conn:
         ids = [
             r[0]
-            for r in conn.execute(text('SELECT "Bill_ID" FROM public."BILL_MASTER" ORDER BY "Bill_ID"'))
+            for r in (
+                await conn.execute(text('SELECT "Bill_ID" FROM public."BILL_MASTER" ORDER BY "Bill_ID"'))
+            ).fetchall()
         ]
         assert ids == [2, 10]
-        max_pk = conn.execute(
-            text("SELECT last_max_pk FROM _mdb_rep.table_state WHERE table_name = 'BILL_MASTER'")
+        max_pk = (
+            await conn.execute(
+                text("SELECT last_max_pk FROM _mdb_rep.table_state WHERE table_name = 'BILL_MASTER'")
+            )
         ).scalar()
         assert max_pk == "10"
 
 
-def test_keyed_tail_and_rolling_reconciliation(pg_test_db, tmp_path):
-    """Verify rolling reconciliation catches historical updates outside the tail window."""
+@pytest.mark.asyncio
+async def test_keyed_tail_and_rolling_reconciliation(pg_test_db, tmp_path):
+    """Verify full streaming hash diff catches historical updates and deletes."""
     pg_engine, _ = pg_test_db
     mdb_file = tmp_path / "Billing.mdb"
     _touch_mdb_file(str(mdb_file), b"tail-v1")
@@ -484,21 +516,22 @@ def test_keyed_tail_and_rolling_reconciliation(pg_test_db, tmp_path):
         mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
         mdb_conn_factory=lambda _snap: fake_mdb,
         snapshot_dir=str(tmp_path / "snaps"),
-        reconcile_tail_window=2,  # tail is PK > 4 (rows 5, 6); historical is 1..4
+        reconcile_tail_window=2,
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        scheduler.run_once(force=True)
+        await scheduler.run_once(force=True)
 
-        # Update historical row 1 (outside tail > 4) and tail row 6, hard-delete row 2
         fake_mdb.exec_write('UPDATE "Items" SET "Val" = \'v1_hist\' WHERE "ID" = 1')
         fake_mdb.exec_write('UPDATE "Items" SET "Val" = \'v6_tail\' WHERE "ID" = 6')
         fake_mdb.exec_write('DELETE FROM "Items" WHERE "ID" = 2')
         _touch_mdb_file(str(mdb_file), b"tail-v2")
-        scheduler.run_once()
+        await scheduler.run_once()
 
-    with pg_engine.connect() as conn:
-        rows = conn.execute(text('SELECT "ID", "Val" FROM public."Items" ORDER BY "ID"')).fetchall()
+    async with pg_engine.connect() as conn:
+        rows = (
+            await conn.execute(text('SELECT "ID", "Val" FROM public."Items" ORDER BY "ID"'))
+        ).fetchall()
         assert rows == [
             (1, "v1_hist"),
             (3, "v3"),
@@ -508,7 +541,8 @@ def test_keyed_tail_and_rolling_reconciliation(pg_test_db, tmp_path):
         ]
 
 
-def test_scheduler_watchdog_debounce_and_stat_gate(pg_test_db, tmp_path):
+@pytest.mark.asyncio
+async def test_scheduler_watchdog_debounce_and_stat_gate(pg_test_db, tmp_path):
     """Verify watchdog triggers debounced replication and stat gate skips unchanged cycles while renewing lease."""
     pg_engine, _ = pg_test_db
     mdb_file = tmp_path / "Billing.mdb"
@@ -528,26 +562,27 @@ def test_scheduler_watchdog_debounce_and_stat_gate(pg_test_db, tmp_path):
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        first = scheduler.run_once(force=True)
+        first = await scheduler.run_once(force=True)
         assert len(first) == 3
 
         # Unchanged file -> stat gate skips copy/ODBC work
-        skipped = scheduler.run_once(force=False)
+        skipped = await scheduler.run_once(force=False)
         assert skipped == []
 
         # Debounced FS event simulation
         scheduler._mark_dirty()
-        time.sleep(0.05)
+        await asyncio.sleep(0.05)
         scheduler._mark_dirty()
-        t_start = time.monotonic()
-        scheduler._wait_debounced()
-        elapsed = time.monotonic() - t_start
+        t_start = asyncio.get_running_loop().time()
+        await scheduler._wait_debounced()
+        elapsed = asyncio.get_running_loop().time() - t_start
         assert elapsed >= 0.18
         assert not scheduler._dirty_event.is_set()
 
 
-def test_multiset_hash_sensitivity_and_database_config():
-    """Verify BLAKE2b multiset hash distinguishes duplicates and DB timeouts match mandates."""
+@pytest.mark.asyncio
+async def test_multiset_hash_sensitivity_and_database_config():
+    """Verify BLAKE2b multiset hash, async pool settings, PG* config building, and async health server."""
     h1 = compute_row_hash((1, "A"))
     h2 = compute_row_hash((1, "a"))
     assert h1 != h2
@@ -563,13 +598,40 @@ def test_multiset_hash_sensitivity_and_database_config():
     assert eng.pool.size() == 5
     assert eng.pool._max_overflow == 5
 
-    # Verify ThreadingHTTPServer is used
-    with patch("src.mdb_sync.utils.health.ThreadingHTTPServer") as mock_srv:
-        mock_srv.return_value.serve_forever = lambda: None
-        with patch.object(settings, "HEALTH_PORT", 0):
-            start_health_server()
-        mock_srv.assert_called_once()
-        assert mock_srv.call_args[0][1] is HealthAndMetricsHandler
+    # Verify discrete PG* URL construction handles special characters and Azure SSL
+    pg_settings = Settings(
+        _env_file=None,
+        PGHOST="vgis-prod-db.postgres.database.azure.com",
+        PGUSER="veenaProdAdmin",
+        PGPORT=5432,
+        PGDATABASE="packing_slip",
+        PGPASSWORD="P@ss#w0rd/1?2%",
+    )
+    async_url = pg_settings.postgres_sqlalchemy_url
+    assert async_url.drivername == "postgresql+asyncpg"
+    assert async_url.host == "vgis-prod-db.postgres.database.azure.com"
+    assert async_url.username == "veenaProdAdmin"
+    assert async_url.password == "P@ss#w0rd/1?2%"
+    assert async_url.database == "packing_slip"
+    assert async_url.query.get("ssl") == "require"
+    assert pg_settings.build_postgres_url(async_driver=False).query.get("sslmode") == "require"
+
+    # Verify async health server responds cleanly over TCP
+    with patch.object(settings, "HEALTH_HOST", "127.0.0.1"), patch.object(settings, "HEALTH_PORT", 0):
+        srv = await start_health_server()
+        try:
+            port = srv.sockets[0].getsockname()[1]
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"GET /liveness HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            await writer.drain()
+            raw_resp = await reader.read(4096)
+            writer.close()
+            await writer.wait_closed()
+            assert b"HTTP/1.1 " in raw_resp
+            assert b"scheduler_alive" in raw_resp
+        finally:
+            srv.close()
+            await srv.wait_closed()
 
 
 def test_mdbtools_hy000_catalog_fallback_and_utf8_encoding():
@@ -636,7 +698,8 @@ def test_mdbtools_hy000_catalog_fallback_and_utf8_encoding():
     assert catalog[1].pk_columns == []
 
 
-def test_scheduler_isolates_pyodbc_error_from_postgres_reset(tmp_path):
+@pytest.mark.asyncio
+async def test_scheduler_isolates_pyodbc_error_from_postgres_reset(tmp_path):
     """Verify pyodbc.Error does not call recreate_db_engine(), while SQLAlchemyError does."""
     fencing = MagicMock()
     scheduler = SyncScheduler(
@@ -648,7 +711,7 @@ def test_scheduler_isolates_pyodbc_error_from_postgres_reset(tmp_path):
 
     call_count = 0
 
-    def fake_run_once(force=False):
+    async def fake_run_once(force=False):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -661,8 +724,8 @@ def test_scheduler_isolates_pyodbc_error_from_postgres_reset(tmp_path):
     scheduler.run_once = fake_run_once  # type: ignore[method-assign]
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.postgres_breaker.is_available", return_value=True), \
-         patch("src.mdb_sync.scheduler.sync_scheduler.recreate_db_engine") as mock_recreate:
-        scheduler.start()
+         patch("src.mdb_sync.scheduler.sync_scheduler.recreate_db_engine", new_callable=AsyncMock) as mock_recreate:
+        await scheduler.start()
 
     assert mock_recreate.call_count == 1
 
@@ -818,7 +881,8 @@ def test_snapshot_manager_concurrent_write_detection_direct_and_vss(tmp_path):
                 assert fh.read() == b"VALID_MDB_HEADER_AND_PAGES"
 
 
-def test_scheduler_retries_transient_1206_torn_snapshot(pg_test_db, tmp_path):
+@pytest.mark.asyncio
+async def test_scheduler_retries_transient_1206_torn_snapshot(pg_test_db, tmp_path):
     """Verify SyncScheduler retries -1206 torn-snapshot failures within run_once() and succeeds."""
     pg_engine, _ = pg_test_db
     mdb = _build_sample_mdb()
@@ -850,7 +914,7 @@ def test_scheduler_retries_transient_1206_torn_snapshot(pg_test_db, tmp_path):
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        results = scheduler.run_once(force=True)
+        results = await scheduler.run_once(force=True)
     assert attempts == 2
     assert len(results) == 3
     assert scheduler_state.last_cycle_status == "SUCCESS"
@@ -882,7 +946,8 @@ def test_safe_odbc_timestamp_converter_decodes_access_ole_and_text_dates():
     assert _safe_odbc_timestamp_converter(b"\xff\xfe\xfd\xfc\xfb") is None
 
 
-def test_read_indexes_and_periodic_reconcile_on_stale_stat(pg_test_db, tmp_path):
+@pytest.mark.asyncio
+async def test_read_indexes_and_periodic_reconcile_on_stale_stat(pg_test_db, tmp_path):
     """Verify ensure_pg_schema creates operational read indexes and force_reconcile_seconds catches stale mtime."""
     pg_engine, _ = pg_test_db
     mdb_file = tmp_path / "Billing.mdb"
@@ -901,13 +966,15 @@ def test_read_indexes_and_periodic_reconcile_on_stale_stat(pg_test_db, tmp_path)
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        scheduler.run_once(force=True)
+        await scheduler.run_once(force=True)
 
-        with pg_engine.connect() as conn:
-            idx_cols = conn.execute(
-                text(
-                    "SELECT tablename, indexdef FROM pg_indexes "
-                    "WHERE schemaname = 'public' AND tablename IN ('BILL_MASTER', 'Bill_Detail')"
+        async with pg_engine.connect() as conn:
+            idx_cols = (
+                await conn.execute(
+                    text(
+                        "SELECT tablename, indexdef FROM pg_indexes "
+                        "WHERE schemaname = 'public' AND tablename IN ('BILL_MASTER', 'Bill_Detail')"
+                    )
                 )
             ).fetchall()
         idx_defs = " ".join(d for _, d in idx_cols)
@@ -919,13 +986,15 @@ def test_read_indexes_and_periodic_reconcile_on_stale_stat(pg_test_db, tmp_path)
             'INSERT INTO "BILL_MASTER" VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             (99, "Stale Stat Corp", "42.0000", 1.0, 2, "2026-12-15T00:00:00", 1, None),
         )
-        time.sleep(0.06)
-        reconciled = scheduler.run_once(force=False)
+        await asyncio.sleep(0.06)
+        reconciled = await scheduler.run_once(force=False)
         assert len(reconciled) == 3
 
-        with pg_engine.connect() as conn:
-            row99 = conn.execute(
-                text('SELECT "Customer_Name" FROM public."BILL_MASTER" WHERE "Bill_ID" = 99')
+        async with pg_engine.connect() as conn:
+            row99 = (
+                await conn.execute(
+                    text('SELECT "Customer_Name" FROM public."BILL_MASTER" WHERE "Bill_ID" = 99')
+                )
             ).scalar()
         assert row99 == "Stale Stat Corp"
 
@@ -982,7 +1051,8 @@ def test_direct_readonly_odbc_creates_zero_temp_files_and_disk_check(tmp_path):
     assert list(snap_dir.glob("mdb_rep_snap_*.mdb")) == []
 
 
-def test_noop_sync_zero_postgres_writes_and_normalized_hashing(pg_test_db, tmp_path):
+@pytest.mark.asyncio
+async def test_noop_sync_zero_postgres_writes_and_normalized_hashing(pg_test_db, tmp_path):
     """Verify hash normalization avoids false updates and unchanged cycles perform zero Postgres data writes."""
     from datetime import timezone
     from sqlalchemy import event
@@ -1011,7 +1081,7 @@ def test_noop_sync_zero_postgres_writes_and_normalized_hashing(pg_test_db, tmp_p
     )
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
-        first_res = scheduler.run_once(force=True)
+        first_res = await scheduler.run_once(force=True)
         assert any(r.inserted > 0 for r in first_res)
 
         write_stmts: list[str] = []
@@ -1021,17 +1091,47 @@ def test_noop_sync_zero_postgres_writes_and_normalized_hashing(pg_test_db, tmp_p
             if upper.startswith(("INSERT", "UPDATE", "DELETE")) and "_mdb_rep.node_identity" not in statement:
                 write_stmts.append(statement)
 
-        event.listen(pg_engine, "before_cursor_execute", _before_exec)
+        event.listen(pg_engine.sync_engine, "before_cursor_execute", _before_exec)
+        from src.mdb_sync.core.replicator import PureMirrorReplicator
+
+        orig_get_raw = PureMirrorReplicator._get_raw_asyncpg_conn
+        raw_writes: list[str] = []
+
+        async def _spied_raw(pg_conn):
+            raw = await orig_get_raw(pg_conn)
+
+            class _WriteSpy:
+                def __getattr__(self, name):
+                    return getattr(raw, name)
+
+                async def execute(self, query, *args, **kwargs):
+                    if query.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+                        raw_writes.append(query)
+                    return await raw.execute(query, *args, **kwargs)
+
+                async def executemany(self, command, args, **kwargs):
+                    raw_writes.append(command)
+                    return await raw.executemany(command, args, **kwargs)
+
+                async def copy_records_to_table(self, *args, **kwargs):
+                    raw_writes.append("COPY")
+                    return await raw.copy_records_to_table(*args, **kwargs)
+
+            return _WriteSpy()
+
         try:
-            noop_res = scheduler.run_once(force=True)
+            with patch.object(PureMirrorReplicator, "_get_raw_asyncpg_conn", side_effect=_spied_raw):
+                noop_res = await scheduler.run_once(force=True)
         finally:
-            event.remove(pg_engine, "before_cursor_execute", _before_exec)
+            event.remove(pg_engine.sync_engine, "before_cursor_execute", _before_exec)
 
         assert all(r.inserted == 0 and r.updated == 0 and r.deleted == 0 for r in noop_res)
         assert write_stmts == []
+        assert raw_writes == []
 
 
-def test_single_instance_lock_exponential_backoff_health_and_log_rotation(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_single_instance_lock_exponential_backoff_health_and_log_rotation(tmp_path, monkeypatch):
     """Verify single-instance lock, 15s->30s->60s->120s->300s backoff, /health degradation, and log rotation."""
     # 1. Single-instance lock prevents concurrent duplicate startup
     lock_file = tmp_path / "mdb_sync.lock"
@@ -1078,12 +1178,12 @@ def test_single_instance_lock_exponential_backoff_health_and_log_rotation(tmp_pa
     waited: list[float] = []
     attempts = 0
 
-    def failing_run_once(force=False):
+    async def failing_run_once(force=False):
         nonlocal attempts
         attempts += 1
         raise pyodbc.Error("HY000", "Transient Access error")
 
-    def fake_wait(timeout=None):
+    async def fake_wait_or_stop(timeout: float) -> bool:
         waited.append(timeout)
         if len(waited) >= 6:
             scheduler._stop_event.set()
@@ -1091,24 +1191,25 @@ def test_single_instance_lock_exponential_backoff_health_and_log_rotation(tmp_pa
         return False
 
     scheduler.run_once = failing_run_once  # type: ignore[method-assign]
-    scheduler._stop_event.wait = fake_wait  # type: ignore[method-assign]
+    scheduler._wait_or_stop = fake_wait_or_stop  # type: ignore[method-assign]
 
     with patch("src.mdb_sync.scheduler.sync_scheduler.postgres_breaker.is_available", return_value=True):
-        scheduler.start()
+        await scheduler.start()
 
     assert waited == [15.0, 30.0, 60.0, 120.0, 240.0, 300.0]
     assert scheduler_state.consecutive_failures == 6
 
-    with patch("src.mdb_sync.utils.health.check_postgres", return_value=True), \
+    with patch("src.mdb_sync.utils.health.check_postgres", AsyncMock(return_value=True)), \
          patch("src.mdb_sync.utils.health.check_mdb", return_value=(True, "OK")), \
-         patch("src.mdb_sync.utils.health.check_control_plane", return_value=(True, "3 tracked tables")), \
+         patch("src.mdb_sync.utils.health.check_control_plane", AsyncMock(return_value=(True, "3 tracked tables"))), \
          patch.object(scheduler_state, "thread", MagicMock(is_alive=MagicMock(return_value=True))), \
          patch.object(scheduler_state, "fencing_ok", True):
-        is_healthy, payload = perform_health_checks()
+        is_healthy, payload = await perform_health_checks()
     assert is_healthy is False
     assert payload["status"] == "DOWN"
     assert payload["components"]["scheduler"]["consecutive_failures"] == 6
     scheduler_state.consecutive_failures = 0
     scheduler_state.last_error = None
+    scheduler_state.task = None
 
 

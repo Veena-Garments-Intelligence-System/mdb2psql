@@ -3,13 +3,13 @@ from datetime import datetime
 from decimal import Decimal
 import re
 import sqlite3
-from typing import Any
-from urllib.parse import urlparse, urlunparse
+from typing import Any, AsyncIterator
 import uuid
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+import pytest_asyncio
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from src.mdb_sync.config import settings
 
@@ -219,43 +219,43 @@ class FakeMDBConnection:
         pass
 
 
-def _swap_db_name(url: str, db_name: str) -> str:
-    parsed = urlparse(url)
-    return urlunparse(parsed._replace(path=f"/{db_name}"))
-
-
-@pytest.fixture
-def pg_test_db() -> tuple[Engine, str]:
-    """Creates an isolated temporary PostgreSQL database for each test and drops it afterwards."""
-    base_url = settings.postgres_url
-    admin_url = _swap_db_name(base_url, "postgres")
+@pytest_asyncio.fixture
+async def pg_test_db() -> AsyncIterator[tuple[AsyncEngine, str]]:
+    """Creates an isolated temporary async PostgreSQL database for each test and drops it afterwards."""
+    base_url = settings.postgres_sqlalchemy_url
+    admin_url = base_url.set(database="postgres")
     test_db_name = f"mdb_rep_test_{uuid.uuid4().hex[:12]}"
-    test_db_url = _swap_db_name(base_url, test_db_name)
+    test_db_url_obj = base_url.set(database=test_db_name)
+    test_db_url = test_db_url_obj.render_as_string(hide_password=False)
 
-    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
     try:
-        with admin_engine.connect() as conn:
-            conn.execute(text(f'CREATE DATABASE "{test_db_name}"'))
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE DATABASE "{test_db_name}"'))
     except Exception as exc:
-        admin_engine.dispose()
+        await admin_engine.dispose()
         pytest.skip(f"PostgreSQL server not reachable for integration tests: {exc}")
 
-    test_engine = create_engine(
-        test_db_url,
+    test_engine = create_async_engine(
+        test_db_url_obj,
         pool_size=5,
         max_overflow=5,
         pool_pre_ping=True,
         connect_args={
-            "connect_timeout": 10,
-            "options": "-c statement_timeout=30000 -c lock_timeout=5000",
+            "timeout": 10,
+            "command_timeout": 300.0,
+            "server_settings": {
+                "statement_timeout": "30000",
+                "lock_timeout": "5000",
+            },
         },
     )
     try:
         yield test_engine, test_db_url
     finally:
-        test_engine.dispose()
-        with admin_engine.connect() as conn:
-            conn.execute(
+        await test_engine.dispose()
+        async with admin_engine.connect() as conn:
+            await conn.execute(
                 text(
                     """
                     SELECT pg_terminate_backend(pid)
@@ -265,5 +265,5 @@ def pg_test_db() -> tuple[Engine, str]:
                 ),
                 {"db": test_db_name},
             )
-            conn.execute(text(f'DROP DATABASE IF EXISTS "{test_db_name}"'))
-        admin_engine.dispose()
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{test_db_name}"'))
+        await admin_engine.dispose()

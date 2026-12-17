@@ -2,35 +2,102 @@ import os
 import socket
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL, make_url
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    # PostgreSQL (supports both DATABASE_URL and legacy POSTGRES_URI)
+    # PostgreSQL (supports discrete PG* env vars, or fallback to DATABASE_URL / POSTGRES_URI)
+    PGHOST: str | None = Field(default=None, validation_alias="PGHOST")
+    PGPORT: int = Field(default=5432, validation_alias="PGPORT")
+    PGUSER: str | None = Field(default=None, validation_alias="PGUSER")
+    PGPASSWORD: str | None = Field(default=None, validation_alias="PGPASSWORD")
+    PGDATABASE: str | None = Field(default=None, validation_alias="PGDATABASE")
+    PGSSLMODE: str | None = Field(default=None, validation_alias="PGSSLMODE")
+
     DATABASE_URL: str = Field(
-        default="postgresql://postgres:postgres@localhost:5432/mdb_sync",
+        default="postgresql+asyncpg://postgres:postgres@localhost:5432/mdb_sync",
         validation_alias=AliasChoices("DATABASE_URL", "POSTGRES_URI"),
     )
 
+    @staticmethod
+    def _resolve_pg_host(host: str | None) -> str:
+        resolved = (host or "localhost").strip()
+        is_docker = os.path.exists("/.dockerenv") or os.environ.get("IS_DOCKER", "false").lower() == "true"
+        if is_docker:
+            if resolved in ("127.0.0.1", "localhost"):
+                return os.environ.get("POSTGRES_HOST", "postgres")
+            return resolved
+        if resolved in ("vgis-postgres", "graphora-postgres", "postgres", "host.docker.internal"):
+            return "localhost"
+        return resolved
+
+    def build_postgres_url(self, *, async_driver: bool = True) -> URL:
+        """Build a SQLAlchemy URL from discrete PG* vars (preferred) or DATABASE_URL fallback."""
+        has_pg_vars = any(
+            val is not None and str(val).strip() != ""
+            for val in (self.PGHOST, self.PGUSER, self.PGDATABASE)
+        )
+        username: str | None
+        password: str | None
+        if has_pg_vars:
+            host = self._resolve_pg_host(self.PGHOST)
+            port = int(self.PGPORT or 5432)
+            username = self.PGUSER.strip() if self.PGUSER and self.PGUSER.strip() else "postgres"
+            password = self.PGPASSWORD
+            database = self.PGDATABASE.strip() if self.PGDATABASE and self.PGDATABASE.strip() else "mdb_sync"
+            query: dict[str, str] = {}
+        else:
+            parsed = make_url(self.DATABASE_URL.strip())
+            host = self._resolve_pg_host(parsed.host)
+            port = int(parsed.port or 5432)
+            username = parsed.username
+            password = parsed.password
+            database = parsed.database or "mdb_sync"
+            query = {str(k): str(v) for k, v in parsed.query.items()}
+
+        is_azure = host.lower().endswith(".postgres.database.azure.com")
+        ssl_pref = self.PGSSLMODE.strip().lower() if self.PGSSLMODE and self.PGSSLMODE.strip() else None
+
+        if async_driver:
+            drivername = "postgresql+asyncpg"
+            raw_sslmode = ssl_pref or query.pop("sslmode", None)
+            if raw_sslmode is not None and "ssl" not in query:
+                query["ssl"] = "disable" if raw_sslmode.lower() == "disable" else "require"
+            elif is_azure and "ssl" not in query:
+                query["ssl"] = "require"
+        else:
+            drivername = "postgresql+psycopg2"
+            raw_ssl = query.pop("ssl", None)
+            if ssl_pref is not None:
+                query["sslmode"] = ssl_pref
+            elif raw_ssl is not None and "sslmode" not in query:
+                query["sslmode"] = "disable" if raw_ssl.lower() == "disable" else "require"
+            elif is_azure and "sslmode" not in query:
+                query["sslmode"] = "require"
+
+        return URL.create(
+            drivername=drivername,
+            username=username,
+            password=password,
+            host=host,
+            port=port,
+            database=database,
+            query=query,
+        )
+
+    @property
+    def postgres_sqlalchemy_url(self) -> URL:
+        return self.build_postgres_url(async_driver=True)
+
     @property
     def postgres_url(self) -> str:
-        is_docker = os.path.exists("/.dockerenv") or os.environ.get("IS_DOCKER", "false").lower() == "true"
+        return self.postgres_sqlalchemy_url.render_as_string(hide_password=False)
 
-        uri = self.DATABASE_URL
-        if uri.startswith("postgresql+asyncpg://"):
-            uri = uri.replace("postgresql+asyncpg://", "postgresql://", 1)
-
-        if is_docker:
-            docker_host = os.environ.get("POSTGRES_HOST", "postgres")
-            uri = uri.replace("@127.0.0.1", f"@{docker_host}")
-            uri = uri.replace("@localhost", f"@{docker_host}")
-            return uri
-
-        uri = uri.replace("@vgis-postgres", "@localhost")
-        uri = uri.replace("@graphora-postgres", "@localhost")
-        uri = uri.replace("@postgres", "@localhost")
-        return uri.replace("@host.docker.internal", "@localhost")
+    @property
+    def sync_postgres_url(self) -> str:
+        return self.build_postgres_url(async_driver=False).render_as_string(hide_password=False)
 
     # Source MDB
     MDB_PATH: str = "./data/raw/Billing.mdb"

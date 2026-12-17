@@ -1,69 +1,80 @@
+import asyncio
 import random
 import threading
 import time
-from urllib.parse import urlparse
-from sqlalchemy import create_engine, select
-from sqlalchemy.engine import Engine
-from sqlalchemy.orm import sessionmaker
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+
 from src.mdb_sync.config import settings
 from src.mdb_sync.logging_config import get_logger
 
 logger = get_logger(__name__)
 
 
-def _build_engine() -> Engine:
-    pg_options = (
-        f"-c statement_timeout={settings.DB_STATEMENT_TIMEOUT_MS} "
-        f"-c lock_timeout={settings.DB_LOCK_TIMEOUT_MS}"
-    )
-    return create_engine(
-        settings.postgres_url,
+def _build_engine() -> AsyncEngine:
+    return create_async_engine(
+        settings.postgres_sqlalchemy_url,
         pool_size=settings.DB_POOL_SIZE,
         max_overflow=settings.DB_MAX_OVERFLOW,
         pool_recycle=settings.DB_POOL_RECYCLE,
         pool_timeout=settings.DB_POOL_TIMEOUT,
         pool_pre_ping=True,
         connect_args={
-            "connect_timeout": settings.DB_CONNECT_TIMEOUT,
-            "options": pg_options,
+            "timeout": settings.DB_CONNECT_TIMEOUT,
+            "command_timeout": max(300.0, settings.DB_STATEMENT_TIMEOUT_MS / 1000.0),
+            "server_settings": {
+                "statement_timeout": str(settings.DB_STATEMENT_TIMEOUT_MS),
+                "lock_timeout": str(settings.DB_LOCK_TIMEOUT_MS),
+            },
         },
     )
 
 
-engine: Engine = _build_engine()
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+engine: AsyncEngine = _build_engine()
+AsyncSessionLocal = async_sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    expire_on_commit=False,
+    bind=engine,
+    class_=AsyncSession,
+)
 recreate_lock = threading.Lock()
 
 
-def get_engine() -> Engine:
-    """Returns the currently active SQLAlchemy Engine instance."""
+def get_engine() -> AsyncEngine:
+    """Returns the currently active SQLAlchemy AsyncEngine instance."""
     return engine
 
 
-def dispose_engine() -> None:
-    """Disposes the active SQLAlchemy connection pool safely."""
+async def dispose_engine() -> None:
+    """Disposes the active SQLAlchemy async connection pool safely."""
     with recreate_lock:
-        engine.dispose()
+        active_engine = engine
+    await active_engine.dispose()
 
 
-def recreate_db_engine() -> Engine:
-    """Disposes and recreates the PostgreSQL engine cleanly under lock."""
+async def recreate_db_engine() -> AsyncEngine:
+    """Disposes and recreates the PostgreSQL async engine cleanly."""
     global engine
     with recreate_lock:
         logger.info("recreating_database_engine")
-        try:
-            engine.dispose()
-        except Exception as e:
-            logger.warning("failed_to_dispose_engine", error=str(e))
+        old_engine = engine
+        new_engine = _build_engine()
+        engine = new_engine
+        AsyncSessionLocal.configure(bind=new_engine)
 
-        engine = _build_engine()
-        SessionLocal.configure(bind=engine)
-        logger.info("database_engine_recreated")
-        return engine
+    try:
+        await old_engine.dispose()
+    except Exception as e:
+        logger.warning("failed_to_dispose_engine", error=str(e))
+
+    logger.info("database_engine_recreated")
+    return new_engine
 
 
-def init_db() -> None:
-    """Verifies database connectivity with bounded exponential backoff."""
+async def init_db() -> None:
+    """Verifies async PostgreSQL connectivity with bounded exponential backoff."""
     retry_count = 0
     start_time = time.time()
 
@@ -72,17 +83,17 @@ def init_db() -> None:
     backoff_max = settings.DB_STARTUP_MAX_BACKOFF
     backoff_factor = settings.DB_STARTUP_BACKOFF_FACTOR
 
-    parsed = urlparse(settings.postgres_url)
-    host = parsed.hostname or "unknown"
-    database = parsed.path.lstrip("/") or "unknown"
+    url = settings.postgres_sqlalchemy_url
+    host = url.host or "unknown"
+    database = url.database or "unknown"
 
-    logger.info("Starting database connection verification", host=host, database=database)
+    logger.info("Starting async database connection verification", host=host, database=database)
 
     while True:
         try:
-            with get_engine().connect() as conn:
-                conn.execute(select(1))
-            logger.info("PostgreSQL connection established", host=host, database=database)
+            async with get_engine().connect() as conn:
+                await conn.execute(select(1))
+            logger.info("PostgreSQL async connection established", host=host, database=database)
             return
         except Exception as e:
             retry_count += 1
@@ -109,4 +120,4 @@ def init_db() -> None:
                 )
                 raise
 
-            time.sleep(sleep_time)
+            await asyncio.sleep(sleep_time)

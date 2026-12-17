@@ -22,8 +22,8 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Override the database URL dynamically from project settings
-config.set_main_option("sqlalchemy.url", settings.postgres_url)
+# Override the database URL dynamically from project settings (escape % for configparser)
+config.set_main_option("sqlalchemy.url", settings.sync_postgres_url.replace("%", "%%"))
 
 # Mirror tables and _mdb_rep control-plane tables are self-bootstrapped dynamically
 target_metadata = None

@@ -1,3 +1,4 @@
+import asyncio
 import codecs
 from collections.abc import Buffer
 from datetime import date, datetime, timedelta, timezone
@@ -346,23 +347,41 @@ class SyncScheduler:
             else settings.RECONCILE_TAIL_WINDOW
         )
 
-        self._stop_event = threading.Event()
-        self._dirty_event = threading.Event()
+        self._stop_event = asyncio.Event()
+        self._dirty_event = asyncio.Event()
         self._event_lock = threading.Lock()
         self._last_fs_event_at: float = 0.0
         self._last_synced_stat: tuple[int, int] | None = None
         self._last_sync_monotonic: float = 0.0
         self._observer: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _set_dirty_on_loop(self) -> None:
+        self._dirty_event.set()
 
     def _mark_dirty(self) -> None:
         with self._event_lock:
             self._last_fs_event_at = time.monotonic()
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self._set_dirty_on_loop)
+                return
+            except RuntimeError:
+                pass
         self._dirty_event.set()
 
     def stop(self, signum=None, frame=None) -> None:
         logger.info("Shutdown signal received. Stopping replication scheduler...")
-        self._stop_event.set()
-        self._dirty_event.set()
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self._stop_event.set)
+                self._loop.call_soon_threadsafe(self._dirty_event.set)
+            except RuntimeError:
+                self._stop_event.set()
+                self._dirty_event.set()
+        else:
+            self._stop_event.set()
+            self._dirty_event.set()
         if self._observer is not None:
             try:
                 self._observer.stop()
@@ -400,10 +419,40 @@ class SyncScheduler:
                 pass
             self._observer = None
 
-    def _wait_debounced(self) -> None:
+    async def _wait_or_stop(self, timeout: float) -> bool:
+        """Sleep up to timeout seconds, returning True immediately if stop_event is set."""
+        if self._stop_event.is_set():
+            return True
+        if timeout <= 0:
+            return self._stop_event.is_set()
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return self._stop_event.is_set()
+
+    async def _wait_debounced(self) -> None:
         """Waits for either a debounced FS event or the fallback poll timeout."""
-        triggered = self._dirty_event.wait(timeout=self.max_poll_seconds)
-        if self._stop_event.is_set() or not triggered:
+        if self._stop_event.is_set():
+            self._dirty_event.clear()
+            return
+
+        dirty_task = asyncio.create_task(self._dirty_event.wait())
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {dirty_task, stop_task},
+                timeout=self.max_poll_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+        finally:
+            for t in (dirty_task, stop_task):
+                if not t.done():
+                    t.cancel()
+
+        if self._stop_event.is_set() or not self._dirty_event.is_set():
             self._dirty_event.clear()
             return
 
@@ -413,11 +462,11 @@ class SyncScheduler:
             remaining = self.debounce_seconds - elapsed
             if remaining <= 0:
                 break
-            self._stop_event.wait(timeout=remaining)
+            await self._wait_or_stop(remaining)
 
         self._dirty_event.clear()
 
-    def run_once(self, force: bool = False) -> list[TableSyncResult]:
+    async def run_once(self, force: bool = False) -> list[TableSyncResult]:
         """Executes a single fenced snapshot-and-replicate cycle if the .mdb file changed."""
         if not os.path.exists(self.mdb_path):
             logger.warning("MDB file does not exist; skipping cycle", path=self.mdb_path)
@@ -430,12 +479,12 @@ class SyncScheduler:
         )
         if not force and not changed and not reconcile_due and scheduler_state.last_cycle_status == "SUCCESS":
             self.fencing_manager.engine = get_engine()
-            self.fencing_manager.renew_lease(self.mdb_path)
+            await self.fencing_manager.renew_lease(self.mdb_path)
             scheduler_state.fencing_ok = True
             return []
 
         self.fencing_manager.engine = get_engine()
-        self.fencing_manager.verify_or_bootstrap(self.mdb_path)
+        await self.fencing_manager.verify_or_bootstrap(self.mdb_path)
         scheduler_state.fencing_ok = True
 
         is_mdbtools = "MDBTools" in self.mdb_driver
@@ -461,16 +510,16 @@ class SyncScheduler:
                             is_mdbtools=is_mdbtools,
                         )
                         entered_sync = True
-                        with self.fencing_manager.cycle_guard(self.mdb_path, catalog=catalog):
-                            with get_engine().begin() as pg_conn:
-                                ensure_pg_schema(pg_conn, catalog)
+                        async with self.fencing_manager.cycle_guard(self.mdb_path, catalog=catalog):
+                            async with get_engine().begin() as pg_conn:
+                                await ensure_pg_schema(pg_conn, catalog)
 
                             replicator = PureMirrorReplicator(
                                 engine=get_engine(),
                                 batch_size=self.batch_size,
                                 reconcile_tail_window=self.reconcile_tail_window,
                             )
-                            results = replicator.replicate_all(
+                            results = await replicator.replicate_all(
                                 mdb_conn=mdb_conn,
                                 catalog=catalog,
                                 is_mdbtools=is_mdbtools,
@@ -491,8 +540,8 @@ class SyncScheduler:
                     max_attempts=attempts,
                     error=str(exc),
                 )
-                if self.snapshot_retry_delay_seconds > 0 and self._stop_event.wait(
-                    timeout=self.snapshot_retry_delay_seconds
+                if self.snapshot_retry_delay_seconds > 0 and await self._wait_or_stop(
+                    self.snapshot_retry_delay_seconds
                 ):
                     return []
 
@@ -516,14 +565,16 @@ class SyncScheduler:
             return 0.0
         return float(min(cap, base * (2 ** (consecutive_failures - 1))))
 
-    def start(self) -> None:
+    async def start(self) -> None:
         logger.info(
             "Pure Mirror Replication Scheduler Started",
             mdb_path=self.mdb_path,
             use_snapshot_copy=self.use_snapshot_copy,
             snapshot_mode=self.snapshot_mode if self.use_snapshot_copy else "direct",
         )
+        self._loop = asyncio.get_running_loop()
         scheduler_state.thread = threading.current_thread()
+        scheduler_state.task = asyncio.current_task()
         scheduler_state.consecutive_failures = 0
         scheduler_state.last_error = None
         self._start_watcher()
@@ -535,10 +586,10 @@ class SyncScheduler:
                 try:
                     if not postgres_breaker.is_available():
                         logger.warning("PostgreSQL circuit breaker is OPEN. Waiting...")
-                        self._stop_event.wait(timeout=self.max_poll_seconds)
+                        await self._wait_or_stop(self.max_poll_seconds)
                         continue
 
-                    self.run_once(force=first_run)
+                    await self.run_once(force=first_run)
                     first_run = False
                     consecutive_failures = 0
                     scheduler_state.consecutive_failures = 0
@@ -559,7 +610,7 @@ class SyncScheduler:
                         backoff_seconds=backoff,
                         error=str(exc),
                     )
-                    self._stop_event.wait(timeout=backoff)
+                    await self._wait_or_stop(backoff)
                     continue
                 except (
                     pyodbc.Error,
@@ -579,7 +630,7 @@ class SyncScheduler:
                         error=str(exc),
                         exc_info=True,
                     )
-                    self._stop_event.wait(timeout=backoff)
+                    await self._wait_or_stop(backoff)
                     continue
                 except SQLAlchemyError as exc:
                     consecutive_failures += 1
@@ -588,14 +639,14 @@ class SyncScheduler:
                     scheduler_state.last_cycle_status = "FAILED"
                     backoff = self._compute_failure_backoff(consecutive_failures)
                     logger.error(
-                        "PostgreSQL replication error; resetting connection pool",
+                        "PostgreSQL replication error; resetting async connection pool",
                         consecutive_failures=consecutive_failures,
                         backoff_seconds=backoff,
                         error=str(exc).split("\n")[0],
                         exc_info=True,
                     )
-                    recreate_db_engine()
-                    self._stop_event.wait(timeout=backoff)
+                    await recreate_db_engine()
+                    await self._wait_or_stop(backoff)
                     continue
                 except Exception as exc:
                     consecutive_failures += 1
@@ -610,12 +661,12 @@ class SyncScheduler:
                         error=str(exc).split("\n")[0],
                         exc_info=True,
                     )
-                    self._stop_event.wait(timeout=backoff)
+                    await self._wait_or_stop(backoff)
                     continue
 
                 if self._stop_event.is_set():
                     break
 
-                self._wait_debounced()
+                await self._wait_debounced()
         finally:
             self._stop_watcher()

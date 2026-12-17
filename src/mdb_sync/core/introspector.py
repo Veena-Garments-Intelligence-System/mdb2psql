@@ -6,6 +6,7 @@ from typing import Any
 
 import pyodbc
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from src.mdb_sync.logging_config import get_logger
 
@@ -471,16 +472,18 @@ def introspect_mdb(
             pass
 
 
-def ensure_pg_schema(pg_conn: Any, catalog: list[TableSchema]) -> dict[str, int]:
+async def ensure_pg_schema(pg_conn: AsyncConnection, catalog: list[TableSchema]) -> dict[str, int]:
     """Creates missing tables, runs additive ALTER TABLE ADD COLUMN IF NOT EXISTS, and ensures read indexes."""
-    pg_conn.execute(text("SET LOCAL statement_timeout = '300000'"))
-    existing_rows = pg_conn.execute(
-        text(
-            """
-            SELECT table_name, column_name
-            FROM information_schema.columns
-            WHERE table_schema = 'public'
-            """
+    await pg_conn.execute(text("SET LOCAL statement_timeout = '300000'"))
+    existing_rows = (
+        await pg_conn.execute(
+            text(
+                """
+                SELECT table_name, column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                """
+            )
         )
     ).fetchall()
 
@@ -490,13 +493,15 @@ def ensure_pg_schema(pg_conn: Any, catalog: list[TableSchema]) -> dict[str, int]
 
     existing_tables = {
         r[0]
-        for r in pg_conn.execute(
-            text(
-                """
-                SELECT table_name
-                FROM information_schema.tables
-                WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-                """
+        for r in (
+            await pg_conn.execute(
+                text(
+                    """
+                    SELECT table_name
+                    FROM information_schema.tables
+                    WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+                    """
+                )
             )
         ).fetchall()
     }
@@ -518,7 +523,7 @@ def ensure_pg_schema(pg_conn: Any, catalog: list[TableSchema]) -> dict[str, int]
                 col_defs.append(f"PRIMARY KEY ({pk_list})")
 
             ddl = f"CREATE TABLE {q_table} ({', '.join(col_defs)})"
-            pg_conn.execute(text(ddl))
+            await pg_conn.execute(text(ddl))
             tables_created += 1
             logger.info(
                 "Created mirror table in PostgreSQL",
@@ -534,7 +539,7 @@ def ensure_pg_schema(pg_conn: Any, catalog: list[TableSchema]) -> dict[str, int]
                         f"ALTER TABLE {q_table} "
                         f"ADD COLUMN IF NOT EXISTS {quote_ident(col.name)} {col.pg_type}"
                     )
-                    pg_conn.execute(text(ddl))
+                    await pg_conn.execute(text(ddl))
                     columns_added += 1
                     logger.info(
                         "Added new column to mirror table",
@@ -547,7 +552,7 @@ def ensure_pg_schema(pg_conn: Any, catalog: list[TableSchema]) -> dict[str, int]
         for col in table.columns:
             if col.name in _READ_INDEX_COLUMNS and col.name != single_pk:
                 idx_name = quote_ident(_make_index_name(table.name, col.name))
-                pg_conn.execute(
+                await pg_conn.execute(
                     text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {q_table} ({quote_ident(col.name)})")
                 )
 

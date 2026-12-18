@@ -21,9 +21,10 @@ def _build_engine() -> AsyncEngine:
         pool_timeout=settings.DB_POOL_TIMEOUT,
         pool_pre_ping=True,
         connect_args={
-            "timeout": settings.DB_CONNECT_TIMEOUT,
-            "command_timeout": max(300.0, settings.DB_STATEMENT_TIMEOUT_MS / 1000.0),
+            "timeout": float(settings.DB_CONNECT_TIMEOUT),
+            "command_timeout": float(settings.DB_COMMAND_TIMEOUT_SECONDS),
             "server_settings": {
+                "application_name": "mdb2psql",
                 "statement_timeout": str(settings.DB_STATEMENT_TIMEOUT_MS),
                 "lock_timeout": str(settings.DB_LOCK_TIMEOUT_MS),
             },
@@ -70,6 +71,24 @@ async def recreate_db_engine() -> AsyncEngine:
         logger.warning("failed_to_dispose_engine", error=str(e))
 
     logger.info("database_engine_recreated")
+    return new_engine
+
+
+async def verify_connection(timeout: float | None = None) -> None:
+    """Runs a quick bounded SELECT 1 health query against the active async pool."""
+    probe_timeout = float(timeout if timeout is not None else settings.DB_CONNECT_TIMEOUT)
+
+    async def _probe() -> None:
+        async with get_engine().connect() as conn:
+            await conn.execute(select(1))
+
+    await asyncio.wait_for(_probe(), timeout=probe_timeout)
+
+
+async def reset_pool_and_verify(timeout: float | None = None) -> AsyncEngine:
+    """Disposes/recreates the async pool once and probes connectivity with SELECT 1."""
+    new_engine = await recreate_db_engine()
+    await verify_connection(timeout=timeout)
     return new_engine
 
 

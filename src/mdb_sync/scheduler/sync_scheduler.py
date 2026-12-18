@@ -4,6 +4,7 @@ from collections.abc import Buffer
 from datetime import date, datetime, timedelta, timezone
 import math
 import os
+import random
 import re
 import struct
 import threading
@@ -11,27 +12,32 @@ import time
 from typing import Any, Callable
 
 import pyodbc
-from sqlalchemy.exc import SQLAlchemyError
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from src.mdb_sync.config import settings
-from src.mdb_sync.core.fencing import (
-    FencingViolationError,
-    LeaseConflictError,
-    NodeFencingManager,
+from src.mdb_sync.core.fencing import FencingViolationError, NodeFencingManager
+from src.mdb_sync.core.introspector import TableSchema, ensure_pg_schema, introspect_mdb
+from src.mdb_sync.core.replicator import (
+    CheckpointStore,
+    PureMirrorReplicator,
+    TableSyncResult,
 )
-from src.mdb_sync.core.introspector import ensure_pg_schema, introspect_mdb
-from src.mdb_sync.core.replicator import PureMirrorReplicator, TableSyncResult
-from src.mdb_sync.core.snapshot import (
-    InsufficientDiskSpaceError,
-    SnapshotManager,
-    SnapshotTornError,
-    VSSUnavailableError,
+from src.mdb_sync.core.snapshot import SnapshotManager
+from src.mdb_sync.infrastructure.postgres.database import (
+    get_engine,
+    recreate_db_engine,
+    verify_connection,
 )
-from src.mdb_sync.infrastructure.postgres.database import get_engine, recreate_db_engine
 from src.mdb_sync.logging_config import get_logger
 from src.mdb_sync.utils.circuit_breaker import postgres_breaker
+from src.mdb_sync.utils.errors import (
+    DeduplicatedErrorLogger,
+    ErrorKind,
+    classify_error,
+    is_schema_drift_error,
+    summarize_error,
+)
 from src.mdb_sync.utils.health import scheduler_state
 from src.mdb_sync.utils.metrics import REPLICATOR_LAST_SYNC_LAG_SECONDS
 
@@ -299,6 +305,10 @@ class SyncScheduler:
         snapshot_retry_delay_seconds: float | None = None,
         batch_size: int | None = None,
         reconcile_tail_window: int | None = None,
+        checkpoint_path: str | None = None,
+        lock_contention_poll_seconds: float | None = None,
+        heavy_table_interval_seconds: float | None = None,
+        error_log_cooldown_seconds: float | None = None,
     ):
         self.mdb_path = mdb_path or settings.MDB_PATH
         self.mdb_driver = mdb_driver or settings.MDB_DRIVER
@@ -355,13 +365,54 @@ class SyncScheduler:
             if reconcile_tail_window is not None
             else settings.RECONCILE_TAIL_WINDOW
         )
+        self.lock_contention_poll_seconds = (
+            lock_contention_poll_seconds
+            if lock_contention_poll_seconds is not None
+            else settings.LOCK_CONTENTION_POLL_SECONDS
+        )
+        self.heavy_table_interval_seconds = (
+            heavy_table_interval_seconds
+            if heavy_table_interval_seconds is not None
+            else settings.HEAVY_TABLE_INTERVAL_SECONDS
+        )
+
+        resolved_ckpt_path = checkpoint_path or settings.CHECKPOINT_PATH
+        if not resolved_ckpt_path:
+            ident_path = getattr(self.fencing_manager, "identity_path", None)
+            if isinstance(ident_path, str) and ident_path.strip():
+                resolved_ckpt_path = os.path.join(
+                    os.path.dirname(os.path.expanduser(ident_path)),
+                    "checkpoint.json",
+                )
+        self.checkpoint_path = resolved_ckpt_path
+        self.checkpoint = CheckpointStore(self.checkpoint_path)
+
+        cooldown = (
+            error_log_cooldown_seconds
+            if error_log_cooldown_seconds is not None
+            else settings.ERROR_LOG_COOLDOWN_SECONDS
+        )
+        self._error_logger = DeduplicatedErrorLogger(cooldown)
 
         self._stop_event = asyncio.Event()
         self._dirty_event = asyncio.Event()
         self._event_lock = threading.Lock()
+        self._pool_reset_lock = asyncio.Lock()
         self._last_fs_event_at: float = 0.0
         self._last_synced_stat: tuple[int, int] | None = None
         self._last_sync_monotonic: float = 0.0
+        self._last_heavy_sync_monotonic: float = 0.0
+        self._heavy_pending: bool = False
+        raw_schema_stat = self.checkpoint.data.get("schema_verified_stat")
+        if (
+            isinstance(raw_schema_stat, list)
+            and len(raw_schema_stat) == 2
+            and all(isinstance(v, int) for v in raw_schema_stat)
+        ):
+            self._schema_verified_stat: tuple[int, int] | None = (raw_schema_stat[0], raw_schema_stat[1])
+        else:
+            self._schema_verified_stat = None
+        self._schema_drift_flagged: bool = bool(self.checkpoint.data.get("in_progress", False))
         self._observer: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -475,18 +526,78 @@ class SyncScheduler:
 
         self._dirty_event.clear()
 
-    async def run_once(self, force: bool = False) -> list[TableSyncResult]:
+    @staticmethod
+    def _partition_and_order_catalog(catalog: list[TableSchema]) -> list[TableSchema]:
+        hot_set = settings.hot_table_names
+        heavy_set = settings.heavy_table_names
+
+        def _tier(tbl: TableSchema) -> tuple[int, str]:
+            cf = tbl.name.casefold()
+            if cf in hot_set:
+                return (0, cf)
+            if cf in heavy_set:
+                return (2, cf)
+            return (1, cf)
+
+        return sorted(catalog, key=_tier)
+
+    async def _reset_sink_pool_and_probe(self) -> None:
+        async with self._pool_reset_lock:
+            await recreate_db_engine()
+            self.fencing_manager.engine = get_engine()
+            try:
+                await verify_connection(timeout=settings.DB_CONNECT_TIMEOUT)
+            except Exception as exc:
+                self._error_logger.log_error(
+                    logger,
+                    key=f"probe:{type(exc).__name__}",
+                    event="PostgreSQL SELECT 1 probe failed after pool reset",
+                    level="warning",
+                    exc=exc,
+                )
+
+    def _compute_sink_backoff(self, consecutive_failures: int) -> float:
+        seq = settings.TABLE_RETRY_BACKOFFS or (2.0, 5.0, 10.0, 30.0)
+        idx = min(max(0, consecutive_failures - 1), len(seq) - 1)
+        base = float(seq[idx])
+        if self.failure_backoff_base_seconds < 1.0:
+            base = min(base, max(0.0, self.failure_backoff_base_seconds * (2 ** idx)))
+        cap = max(base, float(seq[-1]))
+        if self.failure_backoff_base_seconds < 1.0:
+            cap = min(cap, max(base, self.failure_backoff_max_seconds))
+        return float(min(cap, max(0.0, base * random.uniform(0.85, 1.15))))
+
+    async def run_once(
+        self,
+        force: bool = False,
+        *,
+        include_heavy: bool | None = None,
+    ) -> list[TableSyncResult]:
         """Executes a single fenced snapshot-and-replicate cycle if the .mdb file changed."""
         if not os.path.exists(self.mdb_path):
             logger.warning("MDB file does not exist; skipping cycle", path=self.mdb_path)
             return []
 
         changed, current_stat = SnapshotManager.has_changed(self.mdb_path, self._last_synced_stat)
+        now_mono = time.monotonic()
         reconcile_due = (
             self.force_reconcile_seconds > 0
-            and (time.monotonic() - self._last_sync_monotonic) >= self.force_reconcile_seconds
+            and (now_mono - self._last_sync_monotonic) >= self.force_reconcile_seconds
         )
-        if not force and not changed and not reconcile_due and scheduler_state.last_cycle_status == "SUCCESS":
+        heavy_due = (
+            self._heavy_pending
+            and (now_mono - self._last_heavy_sync_monotonic) >= self.heavy_table_interval_seconds
+        )
+        resuming_interrupted = bool(self.checkpoint.data.get("in_progress"))
+
+        if (
+            not force
+            and not changed
+            and not reconcile_due
+            and not heavy_due
+            and not resuming_interrupted
+            and scheduler_state.last_cycle_status == "SUCCESS"
+        ):
             self.fencing_manager.engine = get_engine()
             await self.fencing_manager.renew_lease(self.mdb_path)
             scheduler_state.fencing_ok = True
@@ -498,6 +609,7 @@ class SyncScheduler:
             force=force,
             stat_changed=changed,
             reconcile_due=reconcile_due,
+            resuming_interrupted=resuming_interrupted,
         )
         self.fencing_manager.engine = get_engine()
         await self.fencing_manager.verify_or_bootstrap(self.mdb_path)
@@ -506,6 +618,8 @@ class SyncScheduler:
         is_mdbtools = "MDBTools" in self.mdb_driver
         results: list[TableSyncResult] = []
         attempts = max(1, self.snapshot_retry_attempts)
+        preempted = False
+        included_heavy = False
 
         for attempt in range(1, attempts + 1):
             entered_sync = False
@@ -525,28 +639,124 @@ class SyncScheduler:
                             mdb_path=snap_path,
                             is_mdbtools=is_mdbtools,
                         )
-                        logger.info("MDB schema introspected", tables=len(catalog))
+                        ordered_catalog = self._partition_and_order_catalog(catalog)
+                        logger.info("MDB schema introspected", tables=len(ordered_catalog))
                         entered_sync = True
-                        async with self.fencing_manager.cycle_guard(self.mdb_path, catalog=catalog):
-                            async with get_engine().begin() as pg_conn:
-                                schema_res = await ensure_pg_schema(pg_conn, catalog)
-                            logger.info(
-                                "PostgreSQL schema verified",
-                                tables_created=schema_res["tables_created"],
-                                columns_added=schema_res["columns_added"],
+                        async with self.fencing_manager.cycle_guard(
+                            self.mdb_path, catalog=ordered_catalog
+                        ):
+                            need_schema_check = (
+                                self._schema_drift_flagged
+                                or self._schema_verified_stat != current_stat
                             )
+                            if need_schema_check:
+                                async with get_engine().begin() as pg_conn:
+                                    schema_res = await ensure_pg_schema(pg_conn, ordered_catalog)
+                                self._schema_verified_stat = current_stat
+                                self._schema_drift_flagged = False
+                                self.checkpoint.mark_schema_verified(current_stat)
+                                logger.info(
+                                    "PostgreSQL schema verified",
+                                    tables_created=schema_res["tables_created"],
+                                    columns_added=schema_res["columns_added"],
+                                )
+                            else:
+                                logger.debug(
+                                    "Skipping PostgreSQL schema check (stat unchanged, no drift)",
+                                    tables=len(ordered_catalog),
+                                )
 
                             replicator = PureMirrorReplicator(
                                 engine=get_engine(),
                                 batch_size=self.batch_size,
                                 reconcile_tail_window=self.reconcile_tail_window,
+                                engine_getter=get_engine,
+                                on_transient_sink_error=self._reset_sink_pool_and_probe,
+                                error_logger=self._error_logger,
                             )
-                            results = await replicator.replicate_all(
-                                mdb_conn=mdb_conn,
-                                catalog=catalog,
-                                is_mdbtools=is_mdbtools,
-                                stop_check=self._stop_event.is_set,
+
+                            selected_catalog = list(ordered_catalog)
+                            if resuming_interrupted:
+                                table_states = await replicator.get_table_states()
+                                committed_ckpt = self.checkpoint.data.get("committed_tables", {})
+                                ckpt_stat = self.checkpoint.data.get("mdb_stat")
+                                cur_stat_list = (
+                                    list(current_stat) if current_stat is not None else None
+                                )
+                                hot_set = settings.hot_table_names
+                                selected_catalog = [
+                                    tbl
+                                    for tbl in ordered_catalog
+                                    if (
+                                        tbl.name not in committed_ckpt
+                                        or table_states.get(tbl.name, {}).get("status") != "SUCCESS"
+                                        or (
+                                            ckpt_stat != cur_stat_list
+                                            and tbl.name.casefold() in hot_set
+                                        )
+                                    )
+                                ]
+                                logger.info(
+                                    "Resuming interrupted cycle for uncommitted/drifted tables",
+                                    last_committed=self.checkpoint.data.get("last_committed_table"),
+                                    remaining_tables=len(selected_catalog),
+                                    total_tables=len(ordered_catalog),
+                                )
+
+                            heavy_set = settings.heavy_table_names
+                            should_include_heavy = (
+                                include_heavy
+                                if include_heavy is not None
+                                else True
                             )
+                            if (
+                                not should_include_heavy
+                                and not force
+                                and not reconcile_due
+                                and not heavy_due
+                                and not resuming_interrupted
+                            ):
+                                has_heavy = any(
+                                    t.name.casefold() in heavy_set for t in selected_catalog
+                                )
+                                selected_catalog = [
+                                    t for t in selected_catalog if t.name.casefold() not in heavy_set
+                                ]
+                                if has_heavy:
+                                    self._heavy_pending = True
+
+                            included_heavy = any(
+                                t.name.casefold() in heavy_set for t in selected_catalog
+                            )
+                            self.checkpoint.begin_cycle(current_stat)
+
+                            def _on_committed(tbl: TableSchema, res: TableSyncResult) -> None:
+                                self.checkpoint.record_table_committed(
+                                    tbl.name,
+                                    row_count=res.total_rows,
+                                    last_max_pk=None,
+                                )
+
+                            try:
+                                results = await replicator.replicate_all(
+                                    mdb_conn=mdb_conn,
+                                    catalog=selected_catalog,
+                                    is_mdbtools=is_mdbtools,
+                                    stop_check=self._stop_event.is_set,
+                                    on_table_committed=_on_committed,
+                                    preempt_check=self._dirty_event.is_set
+                                    if included_heavy and not force
+                                    else None,
+                                )
+                            except Exception as rep_exc:
+                                if is_schema_drift_error(rep_exc):
+                                    self._schema_drift_flagged = True
+                                    self.checkpoint.invalidate_schema_cache()
+                                raise
+
+                            completed_names = {r.table for r in results}
+                            if any(t.name not in completed_names for t in selected_catalog):
+                                preempted = True
                     finally:
                         try:
                             mdb_conn.close()
@@ -567,6 +777,15 @@ class SyncScheduler:
                 ):
                     return []
 
+        if preempted:
+            self._heavy_pending = True
+        elif included_heavy:
+            self._last_heavy_sync_monotonic = time.monotonic()
+            self._heavy_pending = False
+
+        if not preempted and not self._stop_event.is_set():
+            self.checkpoint.finish_cycle(current_stat)
+
         self._last_synced_stat = current_stat
         self._last_sync_monotonic = time.monotonic()
         now_utc = datetime.now(timezone.utc)
@@ -574,6 +793,8 @@ class SyncScheduler:
         scheduler_state.last_cycle_monotonic = time.monotonic()
         scheduler_state.last_cycle_status = "SUCCESS"
         scheduler_state.fencing_ok = True
+        scheduler_state.degraded = False
+        scheduler_state.degraded_reason = None
         scheduler_state.tables_synced = len(results)
         scheduler_state.consecutive_failures = 0
         scheduler_state.last_error = None
@@ -606,6 +827,8 @@ class SyncScheduler:
         scheduler_state.task = asyncio.current_task()
         scheduler_state.consecutive_failures = 0
         scheduler_state.last_error = None
+        scheduler_state.degraded = False
+        scheduler_state.degraded_reason = None
         self._start_watcher()
 
         try:
@@ -614,81 +837,119 @@ class SyncScheduler:
             while not self._stop_event.is_set():
                 try:
                     if not postgres_breaker.is_available():
-                        logger.warning("PostgreSQL circuit breaker is OPEN. Waiting...")
+                        scheduler_state.degraded = True
+                        scheduler_state.degraded_reason = "PostgreSQL circuit breaker OPEN"
+                        self._error_logger.log_error(
+                            logger,
+                            key="breaker_open",
+                            event="PostgreSQL circuit breaker is OPEN; waiting",
+                            level="warning",
+                        )
                         await self._wait_or_stop(self.max_poll_seconds)
                         continue
 
-                    await self.run_once(force=first_run)
+                    heavy_ready = (
+                        first_run
+                        or self._last_heavy_sync_monotonic == 0.0
+                        or (time.monotonic() - self._last_heavy_sync_monotonic)
+                        >= self.heavy_table_interval_seconds
+                    )
+                    if first_run:
+                        await self.run_once(force=True)
+                    else:
+                        await self.run_once(force=False, include_heavy=heavy_ready)
                     first_run = False
+                    if consecutive_failures > 0 or scheduler_state.degraded:
+                        self._error_logger.clear_state(
+                            logger,
+                            recovery_event="MDB replication loop recovered",
+                            prior_failures=consecutive_failures,
+                        )
                     consecutive_failures = 0
                     scheduler_state.consecutive_failures = 0
                     scheduler_state.last_error = None
+                    scheduler_state.degraded = False
+                    scheduler_state.degraded_reason = None
                 except FencingViolationError:
                     scheduler_state.fencing_ok = False
                     scheduler_state.last_cycle_status = "FENCING_VIOLATION"
                     raise
-                except LeaseConflictError as exc:
-                    consecutive_failures += 1
-                    scheduler_state.consecutive_failures = consecutive_failures
-                    scheduler_state.last_error = str(exc).split("\n")[0]
-                    scheduler_state.last_cycle_status = "LEASE_CONFLICT"
-                    backoff = self._compute_failure_backoff(consecutive_failures)
-                    logger.warning(
-                        "Advisory lock held by another worker; backing off",
-                        consecutive_failures=consecutive_failures,
-                        backoff_seconds=backoff,
-                        error=str(exc),
-                    )
-                    await self._wait_or_stop(backoff)
-                    continue
-                except (
-                    pyodbc.Error,
-                    SnapshotTornError,
-                    VSSUnavailableError,
-                    InsufficientDiskSpaceError,
-                ) as exc:
-                    consecutive_failures += 1
-                    scheduler_state.consecutive_failures = consecutive_failures
-                    scheduler_state.last_error = str(exc).split("\n")[0]
-                    scheduler_state.last_cycle_status = "MDB_ERROR"
-                    backoff = self._compute_failure_backoff(consecutive_failures)
-                    logger.error(
-                        "MDB snapshot/ODBC operation failed; skipping Postgres pool reset",
-                        consecutive_failures=consecutive_failures,
-                        backoff_seconds=backoff,
-                        error=str(exc),
-                        exc_info=True,
-                    )
-                    await self._wait_or_stop(backoff)
-                    continue
-                except SQLAlchemyError as exc:
-                    consecutive_failures += 1
-                    scheduler_state.consecutive_failures = consecutive_failures
-                    scheduler_state.last_error = str(exc).split("\n")[0]
-                    scheduler_state.last_cycle_status = "FAILED"
-                    backoff = self._compute_failure_backoff(consecutive_failures)
-                    logger.error(
-                        "PostgreSQL replication error; resetting async connection pool",
-                        consecutive_failures=consecutive_failures,
-                        backoff_seconds=backoff,
-                        error=str(exc).split("\n")[0],
-                        exc_info=True,
-                    )
-                    await recreate_db_engine()
-                    await self._wait_or_stop(backoff)
-                    continue
                 except Exception as exc:
+                    kind = classify_error(exc)
+                    summary = summarize_error(exc)
+
+                    if kind == ErrorKind.LOCK_CONTENTION:
+                        # Advisory lock contention must not increment failures or escalate backoff
+                        scheduler_state.last_error = summary
+                        scheduler_state.last_cycle_status = "LEASE_CONFLICT"
+                        scheduler_state.degraded = True
+                        scheduler_state.degraded_reason = "Advisory lock held by another session"
+                        self._error_logger.log_error(
+                            logger,
+                            key="lock_contention",
+                            event="Advisory lock contention on _mdb_rep; polling without failure escalation",
+                            level="warning",
+                            exc=exc,
+                            poll_seconds=self.lock_contention_poll_seconds,
+                            consecutive_failures=consecutive_failures,
+                        )
+                        await self._wait_or_stop(self.lock_contention_poll_seconds)
+                        continue
+
                     consecutive_failures += 1
                     scheduler_state.consecutive_failures = consecutive_failures
-                    scheduler_state.last_error = str(exc).split("\n")[0]
+                    scheduler_state.last_error = summary
+
+                    if kind == ErrorKind.MDB_ODBC:
+                        scheduler_state.last_cycle_status = "MDB_ERROR"
+                        scheduler_state.degraded = True
+                        scheduler_state.degraded_reason = summary
+                        backoff = self._compute_failure_backoff(consecutive_failures)
+                        self._error_logger.log_error(
+                            logger,
+                            key=f"mdb_odbc:{type(exc).__name__}",
+                            event="MDB snapshot/ODBC operation failed; skipping Postgres pool reset",
+                            level="error",
+                            exc=exc,
+                            consecutive_failures=consecutive_failures,
+                            backoff_seconds=backoff,
+                        )
+                        await self._wait_or_stop(backoff)
+                        continue
+
+                    if kind == ErrorKind.TRANSIENT_SINK:
+                        scheduler_state.last_cycle_status = "DEGRADED"
+                        scheduler_state.degraded = True
+                        scheduler_state.degraded_reason = summary
+                        if is_schema_drift_error(exc):
+                            self._schema_drift_flagged = True
+                            self.checkpoint.invalidate_schema_cache()
+                        backoff = self._compute_sink_backoff(consecutive_failures)
+                        self._error_logger.log_error(
+                            logger,
+                            key=f"sink_outage:{type(exc).__name__}",
+                            event="PostgreSQL sink outage; resetting async pool and keeping health degraded",
+                            level="error",
+                            exc=exc,
+                            consecutive_failures=consecutive_failures,
+                            backoff_seconds=round(backoff, 2),
+                        )
+                        await self._reset_sink_pool_and_probe()
+                        await self._wait_or_stop(backoff)
+                        continue
+
                     scheduler_state.last_cycle_status = "FAILED"
+                    scheduler_state.degraded = True
+                    scheduler_state.degraded_reason = summary
                     backoff = self._compute_failure_backoff(consecutive_failures)
-                    logger.error(
-                        "Unexpected replication cycle error",
+                    self._error_logger.log_error(
+                        logger,
+                        key=f"unexpected:{type(exc).__name__}",
+                        event="Unexpected replication cycle error",
+                        level="error",
+                        exc=exc,
                         consecutive_failures=consecutive_failures,
                         backoff_seconds=backoff,
-                        error=str(exc).split("\n")[0],
-                        exc_info=True,
                     )
                     await self._wait_or_stop(backoff)
                     continue

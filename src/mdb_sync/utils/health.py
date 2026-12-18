@@ -32,6 +32,8 @@ class SchedulerState:
     last_cycle_monotonic: float | None = None
     last_cycle_status: str = "UNKNOWN"
     fencing_ok: bool = False
+    degraded: bool = False
+    degraded_reason: str | None = None
     tables_synced: int = 0
     consecutive_failures: int = 0
     last_error: str | None = None
@@ -86,11 +88,21 @@ async def perform_health_checks() -> tuple[bool, dict]:
     cp_ok, cp_msg = await check_control_plane()
     sched_ok = _is_scheduler_running()
     failures_ok = scheduler_state.consecutive_failures < settings.HEALTH_MAX_CONSECUTIVE_FAILURES
-
+    is_down = not (sched_ok and scheduler_state.fencing_ok and failures_ok)
+    is_degraded = (not is_down) and (
+        scheduler_state.degraded
+        or not pg_ok
+        or not cp_ok
+        or not mdb_ok
+        or scheduler_state.consecutive_failures > 0
+    )
+    overall_status = "DOWN" if is_down else ("DEGRADED" if is_degraded else "UP")
     is_healthy = pg_ok and mdb_ok and sched_ok and scheduler_state.fencing_ok and failures_ok
 
     status_data = {
-        "status": "UP" if is_healthy else "DOWN",
+        "status": overall_status,
+        "degraded": is_degraded,
+        "degraded_reason": scheduler_state.degraded_reason if is_degraded else None,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "components": {
             "postgres": "UP" if pg_ok else "DOWN",
@@ -98,7 +110,9 @@ async def perform_health_checks() -> tuple[bool, dict]:
             "mdb": {"status": "UP" if mdb_ok else "DOWN", "message": mdb_msg},
             "control_plane": {"status": "UP" if cp_ok else "DOWN", "message": cp_msg},
             "scheduler": {
-                "status": "UP" if (sched_ok and failures_ok) else "DOWN",
+                "status": overall_status,
+                "degraded": is_degraded,
+                "degraded_reason": scheduler_state.degraded_reason if is_degraded else None,
                 "last_cycle_completed_at": (
                     scheduler_state.last_cycle_completed_at.isoformat()
                     if scheduler_state.last_cycle_completed_at
@@ -126,15 +140,23 @@ async def _handle_http_request(path: str) -> tuple[int, str, bytes]:
 
     if path == "/health":
         is_healthy, status_data = await perform_health_checks()
-        return (200 if is_healthy else 500), "application/json", json.dumps(status_data).encode("utf-8")
+        http_code = 200 if status_data["status"] in ("UP", "DEGRADED") else 500
+        return http_code, "application/json", json.dumps(status_data).encode("utf-8")
 
     if path == "/readiness":
         pg_ok = await check_postgres()
         mdb_ok, _ = check_mdb()
         failures_ok = scheduler_state.consecutive_failures < settings.HEALTH_MAX_CONSECUTIVE_FAILURES
-        is_ready = pg_ok and mdb_ok and scheduler_state.fencing_ok and failures_ok
+        is_ready = (
+            pg_ok
+            and mdb_ok
+            and scheduler_state.fencing_ok
+            and failures_ok
+            and not scheduler_state.degraded
+        )
         payload = {
             "ready": is_ready,
+            "degraded": scheduler_state.degraded,
             "postgres": "UP" if pg_ok else "DOWN",
             "mdb": "UP" if mdb_ok else "DOWN",
             "fencing": "OK" if scheduler_state.fencing_ok else "FAILED",

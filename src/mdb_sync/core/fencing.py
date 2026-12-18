@@ -344,7 +344,24 @@ class NodeFencingManager:
             try:
                 await self._verify_or_bootstrap_on_conn(guard_conn, identity)
                 yield identity
-                await self._renew_lease_on_conn(guard_conn, identity)
+                try:
+                    await self._renew_lease_on_conn(guard_conn, identity)
+                except FencingViolationError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Fencing guard connection lost during cycle; renewing lease on fresh connection",
+                        error=str(exc).split("\n")[0],
+                    )
+                    try:
+                        await self.renew_lease(mdb_path)
+                    except FencingViolationError:
+                        raise
+                    except Exception as renew_exc:
+                        logger.warning(
+                            "Deferred fencing lease renewal failed; will retry next cycle",
+                            error=str(renew_exc).split("\n")[0],
+                        )
             finally:
                 try:
                     await guard_conn.rollback()

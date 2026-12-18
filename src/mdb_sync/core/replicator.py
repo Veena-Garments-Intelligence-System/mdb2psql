@@ -1,17 +1,21 @@
 import asyncio
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import hashlib
 import json
 import math
+import os
+import random
 import struct
+import tempfile
 import time
-from typing import Any, AsyncIterator, Callable, Iterable
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, TypeVar
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from src.mdb_sync.config import settings
 from src.mdb_sync.core.introspector import (
     ColumnSchema,
     TableSchema,
@@ -19,6 +23,14 @@ from src.mdb_sync.core.introspector import (
     quote_ident,
 )
 from src.mdb_sync.logging_config import get_logger
+from src.mdb_sync.utils.errors import (
+    DeduplicatedErrorLogger,
+    ErrorKind,
+    classify_error,
+    is_schema_drift_error,
+    summarize_error,
+)
+from src.mdb_sync.utils.health import scheduler_state
 from src.mdb_sync.utils.metrics import (
     REPLICATION_CYCLE_DURATION,
     REPLICATOR_ROWS_CHANGED_TOTAL,
@@ -26,6 +38,7 @@ from src.mdb_sync.utils.metrics import (
 )
 
 logger = get_logger(__name__)
+_T = TypeVar("_T")
 
 _NON_TEXT_PG_TYPES = frozenset(
     {
@@ -183,6 +196,106 @@ def _parse_asyncpg_rowcount(status: str | None) -> int:
     return 0
 
 
+def atomic_write_json(path: str, payload: dict[str, Any]) -> None:
+    """Atomically writes JSON using temp file + fsync + os.replace."""
+    resolved = os.path.expanduser(path)
+    parent = os.path.dirname(resolved)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".checkpoint_", suffix=".tmp", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, resolved)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+class CheckpointStore:
+    """Crash-safe local checkpoint tracking committed tables, watermarks, and schema stat."""
+
+    def __init__(self, path: str | None = None):
+        self.path = os.path.expanduser(path) if path else None
+        self.data: dict[str, Any] = self._load()
+
+    def _empty(self) -> dict[str, Any]:
+        return {
+            "in_progress": False,
+            "mdb_stat": None,
+            "last_committed_table": None,
+            "committed_tables": {},
+            "schema_verified_stat": None,
+            "updated_at": None,
+        }
+
+    def _load(self) -> dict[str, Any]:
+        if not self.path or not os.path.exists(self.path):
+            return self._empty()
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if not isinstance(raw, dict):
+                return self._empty()
+            base = self._empty()
+            base.update(raw)
+            if not isinstance(base.get("committed_tables"), dict):
+                base["committed_tables"] = {}
+            return base
+        except Exception as exc:
+            logger.warning("Corrupted local checkpoint ignored", path=self.path, error=str(exc))
+            return self._empty()
+
+    def _flush(self) -> None:
+        if not self.path:
+            return
+        self.data["updated_at"] = datetime.now(timezone.utc).isoformat()
+        atomic_write_json(self.path, self.data)
+
+    def begin_cycle(self, mdb_stat: tuple[int, int] | None) -> None:
+        stat_list = list(mdb_stat) if mdb_stat is not None else None
+        if not (self.data.get("in_progress") and self.data.get("mdb_stat") == stat_list):
+            self.data["in_progress"] = True
+            self.data["mdb_stat"] = stat_list
+            self.data["last_committed_table"] = None
+            self.data["committed_tables"] = {}
+            self._flush()
+
+    def record_table_committed(
+        self,
+        table_name: str,
+        *,
+        row_count: int,
+        last_max_pk: str | None = None,
+    ) -> None:
+        committed = self.data.setdefault("committed_tables", {})
+        committed[table_name] = {
+            "row_count": row_count,
+            "last_max_pk": last_max_pk,
+            "committed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.data["last_committed_table"] = table_name
+        self._flush()
+
+    def mark_schema_verified(self, mdb_stat: tuple[int, int] | None) -> None:
+        self.data["schema_verified_stat"] = list(mdb_stat) if mdb_stat is not None else None
+        self._flush()
+
+    def invalidate_schema_cache(self) -> None:
+        self.data["schema_verified_stat"] = None
+        self._flush()
+
+    def finish_cycle(self, mdb_stat: tuple[int, int] | None) -> None:
+        self.data["in_progress"] = False
+        self.data["mdb_stat"] = list(mdb_stat) if mdb_stat is not None else None
+        self._flush()
+
+
 class PureMirrorReplicator:
     """Async per-table transactional 1:1 MDB-to-PostgreSQL replicator using asyncpg."""
 
@@ -191,10 +304,26 @@ class PureMirrorReplicator:
         engine: AsyncEngine,
         batch_size: int = 1000,
         reconcile_tail_window: int = 5000,
+        *,
+        engine_getter: Callable[[], AsyncEngine] | None = None,
+        on_transient_sink_error: Callable[[], Awaitable[Any]] | None = None,
+        retry_backoffs: tuple[float, ...] | None = None,
+        error_logger: DeduplicatedErrorLogger | None = None,
     ):
         self.engine = engine
+        self._engine_getter = engine_getter
+        self._on_transient_sink_error = on_transient_sink_error
+        self.retry_backoffs = (
+            retry_backoffs if retry_backoffs is not None else settings.TABLE_RETRY_BACKOFFS
+        )
+        self.error_logger = error_logger or DeduplicatedErrorLogger(settings.ERROR_LOG_COOLDOWN_SECONDS)
         self.batch_size = batch_size
         self.reconcile_tail_window = reconcile_tail_window
+
+    def _active_engine(self) -> AsyncEngine:
+        if self._engine_getter is not None:
+            self.engine = self._engine_getter()
+        return self.engine
 
     async def _iter_mdb_batches(
         self,
@@ -253,12 +382,137 @@ class PureMirrorReplicator:
         raw_wrapper = await pg_conn.get_raw_connection()
         return raw_wrapper.driver_connection
 
+    async def _sleep_interruptible(
+        self,
+        seconds: float,
+        stop_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Sleeps up to seconds in small steps; returns True if stop_check triggered."""
+        if stop_check and stop_check():
+            return True
+        if seconds <= 0:
+            return bool(stop_check and stop_check())
+        deadline = time.monotonic() + seconds
+        while True:
+            if stop_check and stop_check():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(remaining, 0.25))
+
+    async def _run_sink_step_with_retry(
+        self,
+        table_name: str,
+        step_name: str,
+        fn: Callable[[], Awaitable[_T]],
+        stop_check: Callable[[], bool] | None = None,
+    ) -> _T:
+        """Retries transient PostgreSQL sink drops per-table with jittered backoff (2s->5s->10s->30s)."""
+        backoffs = self.retry_backoffs
+        max_attempts = 1 + len(backoffs)
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                result = await fn()
+                if attempt > 1:
+                    self.error_logger.clear_state(
+                        logger,
+                        recovery_event="PostgreSQL sink recovered for table",
+                        table=table_name,
+                        step=step_name,
+                        recovered_after_attempts=attempt,
+                    )
+                return result
+            except Exception as exc:
+                if is_schema_drift_error(exc):
+                    raise
+                kind = classify_error(exc)
+                if kind != ErrorKind.TRANSIENT_SINK or attempt >= max_attempts:
+                    if attempt > 1 or kind == ErrorKind.TRANSIENT_SINK:
+                        self.error_logger.log_error(
+                            logger,
+                            key=f"sink:{table_name}:{type(exc).__name__}",
+                            event="PostgreSQL sink step exhausted retries",
+                            exc=exc,
+                            exhausted=True,
+                            table=table_name,
+                            step=step_name,
+                            attempt=attempt,
+                            max_attempts=max_attempts,
+                        )
+                    raise
+
+                base_delay = float(backoffs[attempt - 1])
+                cap = float(max(backoffs)) if backoffs else 30.0
+                jittered = min(cap, max(0.0, base_delay * random.uniform(0.85, 1.15)))
+                scheduler_state.degraded = True
+                scheduler_state.degraded_reason = f"{table_name}: {summarize_error(exc)}"
+
+                self.error_logger.log_error(
+                    logger,
+                    key=f"sink:{type(exc).__name__}",
+                    event="Transient PostgreSQL sink drop; resetting pool and retrying table",
+                    level="warning",
+                    exc=exc,
+                    exhausted=False,
+                    table=table_name,
+                    step=step_name,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    retry_in_seconds=round(jittered, 2),
+                )
+
+                if self._on_transient_sink_error is not None:
+                    try:
+                        await self._on_transient_sink_error()
+                    except Exception as reset_exc:
+                        self.error_logger.log_error(
+                            logger,
+                            key=f"sink_verify:{type(reset_exc).__name__}",
+                            event="PostgreSQL pool verification failed during outage; continuing retry",
+                            level="warning",
+                            exc=reset_exc,
+                            table=table_name,
+                        )
+
+                if await self._sleep_interruptible(jittered, stop_check=stop_check):
+                    raise
+
+        raise RuntimeError(f"Unreachable retry exhaustion for {table_name}")
+
+    async def get_table_states(self) -> dict[str, dict[str, Any]]:
+        """Fetches lightweight _mdb_rep.table_state metadata for drift/restart inspection."""
+        async def _load() -> dict[str, dict[str, Any]]:
+            async with self._active_engine().connect() as pg_conn:
+                rows = (
+                    await pg_conn.execute(
+                        text(
+                            """
+                            SELECT table_name, last_max_pk, last_reconcile_pk, row_count, status
+                            FROM _mdb_rep.table_state
+                            """
+                        )
+                    )
+                ).fetchall()
+            return {
+                str(r[0]): {
+                    "last_max_pk": r[1],
+                    "last_reconcile_pk": r[2],
+                    "row_count": int(r[3]) if r[3] is not None else 0,
+                    "status": r[4],
+                }
+                for r in rows
+            }
+
+        return await self._run_sink_step_with_retry("_mdb_rep", "read_table_states", _load)
+
     async def _replicate_single_pk_table(
         self,
-        pg_conn: AsyncConnection,
         mdb_conn: Any,
         table: TableSchema,
         is_mdbtools: bool,
+        stop_check: Callable[[], bool] | None = None,
     ) -> TableSyncResult:
         t0 = time.monotonic()
         pk_name = table.pk_columns[0]
@@ -268,35 +522,46 @@ class PureMirrorReplicator:
         mdb_table_ref = format_mdb_ident(table.name, is_mdbtools)
         mdb_col_refs = ", ".join(format_mdb_ident(c.name, is_mdbtools) for c in table.columns)
 
-        state_row = (
-            await pg_conn.execute(
-                text(
-                    """
-                    SELECT last_max_pk, last_reconcile_pk, row_count, status
-                    FROM _mdb_rep.table_state
-                    WHERE table_name = :t
-                    """
-                ),
-                {"t": table.name},
-            )
-        ).fetchone()
+        # 1. Short read-only PostgreSQL fetch (closed before scanning Access)
+        async def _read_remote_state() -> tuple[Any, dict[bytes, tuple[Any, bytes]]]:
+            async with self._active_engine().connect() as pg_conn:
+                state_row = (
+                    await pg_conn.execute(
+                        text(
+                            """
+                            SELECT last_max_pk, last_reconcile_pk, row_count, status
+                            FROM _mdb_rep.table_state
+                            WHERE table_name = :t
+                            """
+                        ),
+                        {"t": table.name},
+                    )
+                ).fetchone()
+                raw_conn = await self._get_raw_asyncpg_conn(pg_conn)
+                hash_rows = await raw_conn.fetch(
+                    "SELECT pk_hash, pk_values, row_hash FROM _mdb_rep.row_hashes WHERE table_name = $1",
+                    table.name,
+                )
+            hashes: dict[bytes, tuple[Any, bytes]] = {}
+            for r in hash_rows:
+                raw_pk_val = r["pk_values"]
+                if isinstance(raw_pk_val, str):
+                    raw_pk_val = json.loads(raw_pk_val)
+                hashes[bytes(r["pk_hash"])] = (raw_pk_val, bytes(r["row_hash"]))
+            return state_row, hashes
+
+        state_row, stored_hashes = await self._run_sink_step_with_retry(
+            table.name,
+            "read_state",
+            _read_remote_state,
+            stop_check=stop_check,
+        )
         prev_max_pk = state_row[0] if state_row else None
         prev_reconcile_pk = state_row[1] if state_row else None
         prev_row_count = int(state_row[2]) if (state_row and state_row[2] is not None) else None
         prev_status = state_row[3] if state_row else None
 
-        raw_conn = await self._get_raw_asyncpg_conn(pg_conn)
-        hash_rows = await raw_conn.fetch(
-            "SELECT pk_hash, pk_values, row_hash FROM _mdb_rep.row_hashes WHERE table_name = $1",
-            table.name,
-        )
-        stored_hashes: dict[bytes, tuple[Any, bytes]] = {}
-        for r in hash_rows:
-            raw_pk_val = r["pk_values"]
-            if isinstance(raw_pk_val, str):
-                raw_pk_val = json.loads(raw_pk_val)
-            stored_hashes[bytes(r["pk_hash"])] = (raw_pk_val, bytes(r["row_hash"]))
-
+        # 2. Pure ODBC read & in-memory diff (no PostgreSQL transaction or connection held)
         seen_pk_hashes: set[bytes] = set()
         to_insert: list[tuple[bytes, Any, tuple[Any, ...], bytes]] = []
         to_update: list[tuple[bytes, Any, tuple[Any, ...], bytes]] = []
@@ -350,129 +615,148 @@ class PureMirrorReplicator:
 
         q_table = f"public.{quote_ident(table.name)}"
         q_pk = quote_ident(pk_name)
+        deleted_pk_vals = [
+            bytes.fromhex(stored_hashes[h][0])
+            if pk_col_schema.pg_type == "BYTEA" and isinstance(stored_hashes[h][0], str)
+            else stored_hashes[h][0]
+            for h in deleted_pk_hashes
+        ]
 
-        if deleted_pk_hashes:
-            deleted_pk_vals = [
-                bytes.fromhex(stored_hashes[h][0])
-                if pk_col_schema.pg_type == "BYTEA" and isinstance(stored_hashes[h][0], str)
-                else stored_hashes[h][0]
-                for h in deleted_pk_hashes
-            ]
-            for i in range(0, len(deleted_pk_vals), self.batch_size):
-                chunk_vals = deleted_pk_vals[i : i + self.batch_size]
-                chunk_hashes = deleted_pk_hashes[i : i + self.batch_size]
-                await raw_conn.execute(
-                    f"DELETE FROM {q_table} WHERE {q_pk} = ANY($1)",
-                    chunk_vals,
+        # 3. Short atomic per-table sink commit (rolls back ONLY this table on drop)
+        async def _commit_diff() -> TableSyncResult:
+            async with self._active_engine().begin() as pg_conn:
+                await pg_conn.execute(
+                    text(f"SET LOCAL statement_timeout = '{settings.DB_SINK_STATEMENT_TIMEOUT_MS}'")
                 )
-                await raw_conn.execute(
-                    "DELETE FROM _mdb_rep.row_hashes WHERE table_name = $1 AND pk_hash = ANY($2)",
-                    table.name,
-                    chunk_hashes,
+                await pg_conn.execute(
+                    text(f"SET LOCAL lock_timeout = '{settings.DB_LOCK_TIMEOUT_MS}'")
+                )
+                raw_conn = await self._get_raw_asyncpg_conn(pg_conn)
+
+                if deleted_pk_hashes:
+                    for i in range(0, len(deleted_pk_vals), self.batch_size):
+                        chunk_vals = deleted_pk_vals[i : i + self.batch_size]
+                        chunk_hashes = deleted_pk_hashes[i : i + self.batch_size]
+                        await raw_conn.execute(
+                            f"DELETE FROM {q_table} WHERE {q_pk} = ANY($1)",
+                            chunk_vals,
+                        )
+                        await raw_conn.execute(
+                            "DELETE FROM _mdb_rep.row_hashes WHERE table_name = $1 AND pk_hash = ANY($2)",
+                            table.name,
+                            chunk_hashes,
+                        )
+
+                if to_update:
+                    non_pk_cols = [c for c in table.columns if c.name != pk_name]
+                    if non_pk_cols:
+                        set_clause = ", ".join(
+                            f"{quote_ident(c.name)} = ${i + 1}" for i, c in enumerate(non_pk_cols)
+                        )
+                        pk_param_idx = len(non_pk_cols) + 1
+                        non_pk_indices = [i for i, c in enumerate(table.columns) if c.name != pk_name]
+                        update_sql = f"UPDATE {q_table} SET {set_clause} WHERE {q_pk} = ${pk_param_idx}"
+                        for i in range(0, len(to_update), self.batch_size):
+                            chunk = to_update[i : i + self.batch_size]
+                            update_params = [
+                                tuple(row[idx] for idx in non_pk_indices) + (pk_val,)
+                                for _, pk_val, row, _ in chunk
+                            ]
+                            await raw_conn.executemany(update_sql, update_params)
+
+                    for i in range(0, len(to_update), self.batch_size):
+                        chunk = to_update[i : i + self.batch_size]
+                        await raw_conn.executemany(
+                            "UPDATE _mdb_rep.row_hashes SET row_hash = $1 WHERE table_name = $2 AND pk_hash = $3",
+                            [(row_hash, table.name, pk_hash) for pk_hash, _, _, row_hash in chunk],
+                        )
+
+                if to_insert:
+                    col_names = [c.name for c in table.columns]
+                    await raw_conn.copy_records_to_table(
+                        table.name,
+                        schema_name="public",
+                        records=[row for _, _, row, _ in to_insert],
+                        columns=col_names,
+                    )
+                    upsert_hash_sql = """
+                        INSERT INTO _mdb_rep.row_hashes (table_name, pk_hash, pk_values, row_hash)
+                        VALUES ($1, $2, $3::jsonb, $4)
+                        ON CONFLICT (table_name, pk_hash)
+                        DO UPDATE SET pk_values = EXCLUDED.pk_values, row_hash = EXCLUDED.row_hash
+                    """
+                    for i in range(0, len(to_insert), self.batch_size):
+                        chunk = to_insert[i : i + self.batch_size]
+                        await raw_conn.executemany(
+                            upsert_hash_sql,
+                            [
+                                (table.name, pk_hash, json.dumps(_json_safe_pk(pk_val)), row_hash)
+                                for pk_hash, pk_val, _, row_hash in chunk
+                            ],
+                        )
+
+                duration_ms = (time.monotonic() - t0) * 1000.0
+                await pg_conn.execute(
+                    text(
+                        """
+                        INSERT INTO _mdb_rep.table_state (
+                            table_name, has_pk, pk_columns, last_max_pk, last_reconcile_pk,
+                            row_count, last_synced_at, last_duration_ms, status, last_error
+                        )
+                        VALUES (
+                            :t, TRUE, CAST(:pks AS jsonb), :max_pk, :rec_pk,
+                            :rc, NOW(), :dur, 'SUCCESS', NULL
+                        )
+                        ON CONFLICT (table_name) DO UPDATE SET
+                            has_pk = EXCLUDED.has_pk,
+                            pk_columns = EXCLUDED.pk_columns,
+                            last_max_pk = EXCLUDED.last_max_pk,
+                            last_reconcile_pk = EXCLUDED.last_reconcile_pk,
+                            row_count = EXCLUDED.row_count,
+                            last_synced_at = EXCLUDED.last_synced_at,
+                            last_duration_ms = EXCLUDED.last_duration_ms,
+                            status = 'SUCCESS',
+                            last_error = NULL
+                        """
+                    ),
+                    {
+                        "t": table.name,
+                        "pks": json.dumps(table.pk_columns),
+                        "max_pk": new_max_pk,
+                        "rec_pk": new_reconcile_pk,
+                        "rc": total_rows,
+                        "dur": round(duration_ms, 2),
+                    },
                 )
 
-        if to_update:
-            non_pk_cols = [c for c in table.columns if c.name != pk_name]
-            if non_pk_cols:
-                set_clause = ", ".join(
-                    f"{quote_ident(c.name)} = ${i + 1}" for i, c in enumerate(non_pk_cols)
-                )
-                pk_param_idx = len(non_pk_cols) + 1
-                non_pk_indices = [i for i, c in enumerate(table.columns) if c.name != pk_name]
-                update_sql = f"UPDATE {q_table} SET {set_clause} WHERE {q_pk} = ${pk_param_idx}"
-                for i in range(0, len(to_update), self.batch_size):
-                    chunk = to_update[i : i + self.batch_size]
-                    update_params = [
-                        tuple(row[idx] for idx in non_pk_indices) + (pk_val,)
-                        for _, pk_val, row, _ in chunk
-                    ]
-                    await raw_conn.executemany(update_sql, update_params)
-
-            for i in range(0, len(to_update), self.batch_size):
-                chunk = to_update[i : i + self.batch_size]
-                await raw_conn.executemany(
-                    "UPDATE _mdb_rep.row_hashes SET row_hash = $1 WHERE table_name = $2 AND pk_hash = $3",
-                    [(row_hash, table.name, pk_hash) for pk_hash, _, _, row_hash in chunk],
+                return TableSyncResult(
+                    table=table.name,
+                    inserted=len(to_insert),
+                    updated=len(to_update),
+                    deleted=len(deleted_pk_hashes),
+                    total_rows=total_rows,
+                    duration_ms=round(duration_ms, 2),
                 )
 
-        if to_insert:
-            col_names = [c.name for c in table.columns]
-            await raw_conn.copy_records_to_table(
-                table.name,
-                schema_name="public",
-                records=[row for _, _, row, _ in to_insert],
-                columns=col_names,
-            )
-            upsert_hash_sql = """
-                INSERT INTO _mdb_rep.row_hashes (table_name, pk_hash, pk_values, row_hash)
-                VALUES ($1, $2, $3::jsonb, $4)
-                ON CONFLICT (table_name, pk_hash)
-                DO UPDATE SET pk_values = EXCLUDED.pk_values, row_hash = EXCLUDED.row_hash
-            """
-            for i in range(0, len(to_insert), self.batch_size):
-                chunk = to_insert[i : i + self.batch_size]
-                await raw_conn.executemany(
-                    upsert_hash_sql,
-                    [
-                        (table.name, pk_hash, json.dumps(_json_safe_pk(pk_val)), row_hash)
-                        for pk_hash, pk_val, _, row_hash in chunk
-                    ],
-                )
-
-        duration_ms = (time.monotonic() - t0) * 1000.0
-        await pg_conn.execute(
-            text(
-                """
-                INSERT INTO _mdb_rep.table_state (
-                    table_name, has_pk, pk_columns, last_max_pk, last_reconcile_pk,
-                    row_count, last_synced_at, last_duration_ms, status, last_error
-                )
-                VALUES (
-                    :t, TRUE, CAST(:pks AS jsonb), :max_pk, :rec_pk,
-                    :rc, NOW(), :dur, 'SUCCESS', NULL
-                )
-                ON CONFLICT (table_name) DO UPDATE SET
-                    has_pk = EXCLUDED.has_pk,
-                    pk_columns = EXCLUDED.pk_columns,
-                    last_max_pk = EXCLUDED.last_max_pk,
-                    last_reconcile_pk = EXCLUDED.last_reconcile_pk,
-                    row_count = EXCLUDED.row_count,
-                    last_synced_at = EXCLUDED.last_synced_at,
-                    last_duration_ms = EXCLUDED.last_duration_ms,
-                    status = 'SUCCESS',
-                    last_error = NULL
-                """
-            ),
-            {
-                "t": table.name,
-                "pks": json.dumps(table.pk_columns),
-                "max_pk": new_max_pk,
-                "rec_pk": new_reconcile_pk,
-                "rc": total_rows,
-                "dur": round(duration_ms, 2),
-            },
-        )
-
-        return TableSyncResult(
-            table=table.name,
-            inserted=len(to_insert),
-            updated=len(to_update),
-            deleted=len(deleted_pk_hashes),
-            total_rows=total_rows,
-            duration_ms=round(duration_ms, 2),
+        return await self._run_sink_step_with_retry(
+            table.name,
+            "commit_diff",
+            _commit_diff,
+            stop_check=stop_check,
         )
 
     async def _replicate_keyless_or_composite_table(
         self,
-        pg_conn: AsyncConnection,
         mdb_conn: Any,
         table: TableSchema,
         is_mdbtools: bool,
+        stop_check: Callable[[], bool] | None = None,
     ) -> TableSyncResult:
         t0 = time.monotonic()
         mdb_table_ref = format_mdb_ident(table.name, is_mdbtools)
         mdb_col_refs = ", ".join(format_mdb_ident(c.name, is_mdbtools) for c in table.columns)
 
+        # 1. Pure ODBC read & hash (zero PG connection/transaction held)
         rows = await self._fetch_mdb_rows(
             mdb_conn,
             f"SELECT {mdb_col_refs} FROM {mdb_table_ref}",
@@ -482,18 +766,27 @@ class PureMirrorReplicator:
         table_hash = compute_multiset_hash(row_hashes)
         total_rows = len(rows)
 
-        prev_state = (
-            await pg_conn.execute(
-                text(
-                    """
-                    SELECT table_hash, row_count, status
-                    FROM _mdb_rep.table_state
-                    WHERE table_name = :t
-                    """
-                ),
-                {"t": table.name},
-            )
-        ).fetchone()
+        async def _read_prev_state() -> Any:
+            async with self._active_engine().connect() as pg_conn:
+                return (
+                    await pg_conn.execute(
+                        text(
+                            """
+                            SELECT table_hash, row_count, status
+                            FROM _mdb_rep.table_state
+                            WHERE table_name = :t
+                            """
+                        ),
+                        {"t": table.name},
+                    )
+                ).fetchone()
+
+        prev_state = await self._run_sink_step_with_retry(
+            table.name,
+            "read_state",
+            _read_prev_state,
+            stop_check=stop_check,
+        )
 
         if (
             prev_state is not None
@@ -513,137 +806,155 @@ class PureMirrorReplicator:
             )
 
         q_table = f"public.{quote_ident(table.name)}"
-        raw_conn = await self._get_raw_asyncpg_conn(pg_conn)
         col_names = [c.name for c in table.columns]
         bare_cols = ", ".join(quote_ident(c.name) for c in table.columns)
-
-        target_has_rows = (
-            await pg_conn.execute(text(f"SELECT EXISTS (SELECT 1 FROM {q_table} LIMIT 1)"))
-        ).scalar()
-
-        if not target_has_rows:
-            deleted_count = 0
-            if rows:
-                await raw_conn.copy_records_to_table(
-                    table.name,
-                    schema_name="public",
-                    records=rows,
-                    columns=col_names,
-                )
-            inserted_count = total_rows
-        else:
-            await raw_conn.execute(f"CREATE TEMP TABLE _tmp_mirror (LIKE {q_table}) ON COMMIT DROP")
-
-            if rows:
-                await raw_conn.copy_records_to_table(
-                    "_tmp_mirror",
-                    records=rows,
-                    columns=col_names,
-                )
-
-            s_cols = ", ".join(f"s.{quote_ident(c.name)}" for c in table.columns)
-            match_expr = " AND ".join(
-                f"t.{quote_ident(c.name)} IS NOT DISTINCT FROM s.{quote_ident(c.name)}"
-                for c in table.columns
-            )
-
-            del_status = await raw_conn.execute(
-                f"""
-                WITH target_numbered AS (
-                    SELECT ctid AS _ctid,
-                           {bare_cols},
-                           md5(ROW({bare_cols})::text) AS _row_md5,
-                           ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
-                    FROM {q_table}
-                ),
-                src_numbered AS (
-                    SELECT {bare_cols},
-                           md5(ROW({bare_cols})::text) AS _row_md5,
-                           ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
-                    FROM _tmp_mirror
-                ),
-                to_delete AS (
-                    SELECT t._ctid
-                    FROM target_numbered t
-                    LEFT JOIN src_numbered s
-                      ON t._row_md5 = s._row_md5
-                     AND t._rn = s._rn
-                     AND {match_expr}
-                    WHERE s._rn IS NULL
-                )
-                DELETE FROM {q_table} tgt
-                USING to_delete d
-                WHERE tgt.ctid = d._ctid
-                """
-            )
-            deleted_count = _parse_asyncpg_rowcount(del_status)
-
-            ins_status = await raw_conn.execute(
-                f"""
-                WITH target_numbered AS (
-                    SELECT {bare_cols},
-                           md5(ROW({bare_cols})::text) AS _row_md5,
-                           ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
-                    FROM {q_table}
-                ),
-                src_numbered AS (
-                    SELECT {bare_cols},
-                           md5(ROW({bare_cols})::text) AS _row_md5,
-                           ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
-                    FROM _tmp_mirror
-                )
-                INSERT INTO {q_table} ({bare_cols})
-                SELECT {s_cols}
-                FROM src_numbered s
-                LEFT JOIN target_numbered t
-                  ON s._row_md5 = t._row_md5
-                 AND s._rn = t._rn
-                 AND {match_expr}
-                WHERE t._rn IS NULL
-                """
-            )
-            inserted_count = _parse_asyncpg_rowcount(ins_status)
-
-        duration_ms = (time.monotonic() - t0) * 1000.0
-        await pg_conn.execute(
-            text(
-                """
-                INSERT INTO _mdb_rep.table_state (
-                    table_name, has_pk, pk_columns, table_hash, row_count,
-                    last_synced_at, last_duration_ms, status, last_error
-                )
-                VALUES (
-                    :t, :has_pk, CAST(:pks AS jsonb), :thash, :rc,
-                    NOW(), :dur, 'SUCCESS', NULL
-                )
-                ON CONFLICT (table_name) DO UPDATE SET
-                    has_pk = EXCLUDED.has_pk,
-                    pk_columns = EXCLUDED.pk_columns,
-                    table_hash = EXCLUDED.table_hash,
-                    row_count = EXCLUDED.row_count,
-                    last_synced_at = EXCLUDED.last_synced_at,
-                    last_duration_ms = EXCLUDED.last_duration_ms,
-                    status = 'SUCCESS',
-                    last_error = NULL
-                """
-            ),
-            {
-                "t": table.name,
-                "has_pk": len(table.pk_columns) > 0,
-                "pks": json.dumps(table.pk_columns),
-                "thash": table_hash,
-                "rc": total_rows,
-                "dur": round(duration_ms, 2),
-            },
+        s_cols = ", ".join(f"s.{quote_ident(c.name)}" for c in table.columns)
+        match_expr = " AND ".join(
+            f"t.{quote_ident(c.name)} IS NOT DISTINCT FROM s.{quote_ident(c.name)}"
+            for c in table.columns
         )
 
-        return TableSyncResult(
-            table=table.name,
-            inserted=inserted_count,
-            updated=0,
-            deleted=deleted_count,
-            total_rows=total_rows,
-            duration_ms=round(duration_ms, 2),
+        # 2. Short atomic per-table sink commit (rolls back ONLY this table on drop)
+        async def _commit_multiset() -> TableSyncResult:
+            async with self._active_engine().begin() as pg_conn:
+                await pg_conn.execute(
+                    text(f"SET LOCAL statement_timeout = '{settings.DB_SINK_STATEMENT_TIMEOUT_MS}'")
+                )
+                await pg_conn.execute(
+                    text(f"SET LOCAL lock_timeout = '{settings.DB_LOCK_TIMEOUT_MS}'")
+                )
+                raw_conn = await self._get_raw_asyncpg_conn(pg_conn)
+
+                target_has_rows = (
+                    await pg_conn.execute(text(f"SELECT EXISTS (SELECT 1 FROM {q_table} LIMIT 1)"))
+                ).scalar()
+
+                if not target_has_rows:
+                    deleted_count = 0
+                    if rows:
+                        await raw_conn.copy_records_to_table(
+                            table.name,
+                            schema_name="public",
+                            records=rows,
+                            columns=col_names,
+                        )
+                    inserted_count = total_rows
+                else:
+                    await raw_conn.execute(
+                        f"CREATE TEMP TABLE _tmp_mirror (LIKE {q_table}) ON COMMIT DROP"
+                    )
+
+                    if rows:
+                        await raw_conn.copy_records_to_table(
+                            "_tmp_mirror",
+                            records=rows,
+                            columns=col_names,
+                        )
+
+                    del_status = await raw_conn.execute(
+                        f"""
+                        WITH target_numbered AS (
+                            SELECT ctid AS _ctid,
+                                   {bare_cols},
+                                   md5(ROW({bare_cols})::text) AS _row_md5,
+                                   ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
+                            FROM {q_table}
+                        ),
+                        src_numbered AS (
+                            SELECT {bare_cols},
+                                   md5(ROW({bare_cols})::text) AS _row_md5,
+                                   ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
+                            FROM _tmp_mirror
+                        ),
+                        to_delete AS (
+                            SELECT t._ctid
+                            FROM target_numbered t
+                            LEFT JOIN src_numbered s
+                              ON t._row_md5 = s._row_md5
+                             AND t._rn = s._rn
+                             AND {match_expr}
+                            WHERE s._rn IS NULL
+                        )
+                        DELETE FROM {q_table} tgt
+                        USING to_delete d
+                        WHERE tgt.ctid = d._ctid
+                        """
+                    )
+                    deleted_count = _parse_asyncpg_rowcount(del_status)
+
+                    ins_status = await raw_conn.execute(
+                        f"""
+                        WITH target_numbered AS (
+                            SELECT {bare_cols},
+                                   md5(ROW({bare_cols})::text) AS _row_md5,
+                                   ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
+                            FROM {q_table}
+                        ),
+                        src_numbered AS (
+                            SELECT {bare_cols},
+                                   md5(ROW({bare_cols})::text) AS _row_md5,
+                                   ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
+                            FROM _tmp_mirror
+                        )
+                        INSERT INTO {q_table} ({bare_cols})
+                        SELECT {s_cols}
+                        FROM src_numbered s
+                        LEFT JOIN target_numbered t
+                          ON s._row_md5 = t._row_md5
+                         AND s._rn = t._rn
+                         AND {match_expr}
+                        WHERE t._rn IS NULL
+                        """
+                    )
+                    inserted_count = _parse_asyncpg_rowcount(ins_status)
+
+                duration_ms = (time.monotonic() - t0) * 1000.0
+                await pg_conn.execute(
+                    text(
+                        """
+                        INSERT INTO _mdb_rep.table_state (
+                            table_name, has_pk, pk_columns, table_hash, row_count,
+                            last_synced_at, last_duration_ms, status, last_error
+                        )
+                        VALUES (
+                            :t, :has_pk, CAST(:pks AS jsonb), :thash, :rc,
+                            NOW(), :dur, 'SUCCESS', NULL
+                        )
+                        ON CONFLICT (table_name) DO UPDATE SET
+                            has_pk = EXCLUDED.has_pk,
+                            pk_columns = EXCLUDED.pk_columns,
+                            table_hash = EXCLUDED.table_hash,
+                            row_count = EXCLUDED.row_count,
+                            last_synced_at = EXCLUDED.last_synced_at,
+                            last_duration_ms = EXCLUDED.last_duration_ms,
+                            status = 'SUCCESS',
+                            last_error = NULL
+                        """
+                    ),
+                    {
+                        "t": table.name,
+                        "has_pk": len(table.pk_columns) > 0,
+                        "pks": json.dumps(table.pk_columns),
+                        "thash": table_hash,
+                        "rc": total_rows,
+                        "dur": round(duration_ms, 2),
+                    },
+                )
+
+                return TableSyncResult(
+                    table=table.name,
+                    inserted=inserted_count,
+                    updated=0,
+                    deleted=deleted_count,
+                    total_rows=total_rows,
+                    duration_ms=round(duration_ms, 2),
+                )
+
+        return await self._run_sink_step_with_retry(
+            table.name,
+            "commit_multiset",
+            _commit_multiset,
+            stop_check=stop_check,
         )
 
     async def replicate_table(
@@ -651,18 +962,17 @@ class PureMirrorReplicator:
         mdb_conn: Any,
         table: TableSchema,
         is_mdbtools: bool,
+        stop_check: Callable[[], bool] | None = None,
     ) -> TableSyncResult:
-        """Replicates a single table atomically inside a single async PostgreSQL transaction."""
-        async with self.engine.begin() as pg_conn:
-            await pg_conn.execute(text("SET LOCAL statement_timeout = '300000'"))
-            if len(table.pk_columns) == 1:
-                result = await self._replicate_single_pk_table(
-                    pg_conn, mdb_conn, table, is_mdbtools
-                )
-            else:
-                result = await self._replicate_keyless_or_composite_table(
-                    pg_conn, mdb_conn, table, is_mdbtools
-                )
+        """Replicates a single table with decoupled ODBC reads and an atomic PG sink commit."""
+        if len(table.pk_columns) == 1:
+            result = await self._replicate_single_pk_table(
+                mdb_conn, table, is_mdbtools, stop_check=stop_check
+            )
+        else:
+            result = await self._replicate_keyless_or_composite_table(
+                mdb_conn, table, is_mdbtools, stop_check=stop_check
+            )
 
         if result.inserted:
             REPLICATOR_ROWS_CHANGED_TOTAL.labels(table=table.name, operation="insert").inc(result.inserted)
@@ -679,17 +989,34 @@ class PureMirrorReplicator:
         catalog: list[TableSchema],
         is_mdbtools: bool = False,
         stop_check: Callable[[], bool] | None = None,
+        on_table_committed: Callable[[TableSchema, TableSyncResult], None] | None = None,
+        preempt_check: Callable[[], bool] | None = None,
     ) -> list[TableSyncResult]:
         """Sequentially replicates every table in catalog, committing each table atomically."""
         cycle_start = time.monotonic()
         results: list[TableSyncResult] = []
+        heavy_set = settings.heavy_table_names
 
         for table in catalog:
             if stop_check and stop_check():
                 logger.warning("Stop requested mid-cycle; halting remaining tables")
                 break
-            res = await self.replicate_table(mdb_conn, table, is_mdbtools=is_mdbtools)
+            if (
+                preempt_check
+                and table.name.casefold() in heavy_set
+                and preempt_check()
+            ):
+                logger.info(
+                    "Deferring remaining heavy table so pending hot updates are not starved",
+                    table=table.name,
+                )
+                break
+            res = await self.replicate_table(
+                mdb_conn, table, is_mdbtools=is_mdbtools, stop_check=stop_check
+            )
             results.append(res)
+            if on_table_committed is not None:
+                on_table_committed(table, res)
             if res.inserted or res.updated or res.deleted:
                 logger.info(
                     "Table replicated",

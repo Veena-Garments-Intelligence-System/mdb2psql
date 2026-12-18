@@ -130,6 +130,13 @@ class Settings(BaseSettings):
     FORCE_RECONCILE_INTERVAL_SECONDS: float = 60.0
     FAILURE_BACKOFF_BASE_SECONDS: float = 15.0
     FAILURE_BACKOFF_MAX_SECONDS: float = 300.0
+    TABLE_RETRY_BACKOFFS: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
+    LOCK_CONTENTION_POLL_SECONDS: float = 5.0
+    ERROR_LOG_COOLDOWN_SECONDS: float = 60.0
+    CHECKPOINT_PATH: str | None = None
+    HOT_TABLES: str = "BILL_MASTER,Receipt_Master,CustomerLedger,ReturnGoods,DailyReport"
+    HEAVY_TABLES: str = "Bill_Detail,LR_MASTER"
+    HEAVY_TABLE_INTERVAL_SECONDS: float = 20.0
     RECONCILE_TAIL_WINDOW: int = 5000
     BATCH_SIZE: int = 1000
 
@@ -139,8 +146,18 @@ class Settings(BaseSettings):
     DB_POOL_RECYCLE: int = 1800
     DB_POOL_TIMEOUT: int = 30
     DB_CONNECT_TIMEOUT: int = 10
+    DB_COMMAND_TIMEOUT_SECONDS: float = 60.0
     DB_STATEMENT_TIMEOUT_MS: int = 30000
+    DB_SINK_STATEMENT_TIMEOUT_MS: int = 120000
     DB_LOCK_TIMEOUT_MS: int = 5000
+
+    @property
+    def hot_table_names(self) -> frozenset[str]:
+        return frozenset(n.strip().casefold() for n in self.HOT_TABLES.split(",") if n.strip())
+
+    @property
+    def heavy_table_names(self) -> frozenset[str]:
+        return frozenset(n.strip().casefold() for n in self.HEAVY_TABLES.split(",") if n.strip())
 
     # Startup Resilience
     DB_STARTUP_RETRY_LIMIT: int | None = None

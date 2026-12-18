@@ -1266,4 +1266,282 @@ def test_introspect_mdb_raises_on_empty_user_catalog() -> None:
     assert captured["kwargs"].get("readonly") is True
 
 
+@pytest.mark.asyncio
+async def test_mid_table_pg_disconnect_rolls_back_only_active_table_and_retries(pg_test_db, tmp_path):
+    """Verify mid-table PG drop rolls back only that table, resets pool once, and retries cleanly."""
+    from typing import Any
+
+    import asyncpg
+
+    from src.mdb_sync.core.fencing import NodeFencingManager
+    from src.mdb_sync.core.introspector import ensure_pg_schema, introspect_mdb
+    from src.mdb_sync.core.replicator import PureMirrorReplicator
+
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"pg-drop-v1")
+    fake_mdb = _build_sample_mdb()
+
+    fencing = NodeFencingManager(pg_engine, str(tmp_path / "identity.json"), "node-drop", lease_ttl_seconds=60)
+    await fencing.verify_or_bootstrap(str(mdb_file))
+    catalog = introspect_mdb(fake_mdb, mdb_path=str(mdb_file), is_mdbtools=False)
+    async with pg_engine.begin() as conn:
+        await ensure_pg_schema(conn, catalog)
+
+    reset_calls = 0
+
+    async def fake_reset() -> None:
+        nonlocal reset_calls
+        reset_calls += 1
+
+    replicator = PureMirrorReplicator(
+        engine=pg_engine,
+        on_transient_sink_error=fake_reset,
+        retry_backoffs=(0.01, 0.02),
+    )
+
+    bill_master = next(t for t in catalog if t.name == "BILL_MASTER")
+    bill_detail = next(t for t in catalog if t.name == "Bill_Detail")
+
+    # 1. Table 1 commits cleanly first
+    res_bm = await replicator.replicate_table(fake_mdb, bill_master, is_mdbtools=False)
+    assert res_bm.inserted == 2
+
+    # 2. Simulate PG drop inside Table 2's transaction right after COPY inserts rows
+    original_get_raw = replicator._get_raw_asyncpg_conn
+    drop_once = True
+
+    class _DroppingRawConn:
+        def __init__(self, inner: Any):
+            self._inner = inner
+
+        def __getattr__(self, item: str) -> Any:
+            return getattr(self._inner, item)
+
+        async def copy_records_to_table(self, *args: Any, **kwargs: Any) -> Any:
+            nonlocal drop_once
+            res = await self._inner.copy_records_to_table(*args, **kwargs)
+            if drop_once:
+                drop_once = False
+                raise asyncpg.ConnectionDoesNotExistError("WinError 64 simulated mid-table drop")
+            return res
+
+    async def wrapped_raw(pg_conn: Any) -> Any:
+        raw = await original_get_raw(pg_conn)
+        return _DroppingRawConn(raw)
+
+    replicator._get_raw_asyncpg_conn = wrapped_raw  # type: ignore[method-assign]
+    res_bd = await replicator.replicate_table(fake_mdb, bill_detail, is_mdbtools=False)
+
+    assert reset_calls == 1
+    assert res_bd.inserted == 3
+    assert scheduler_state.degraded is True
+    scheduler_state.degraded = False
+    scheduler_state.degraded_reason = None
+
+    async with pg_engine.connect() as conn:
+        bm_cnt = (await conn.execute(text('SELECT COUNT(*) FROM public."BILL_MASTER"'))).scalar()
+        bd_cnt = (await conn.execute(text('SELECT COUNT(*) FROM public."Bill_Detail"'))).scalar()
+    assert bm_cnt == 2
+    assert bd_cnt == 3
+
+
+@pytest.mark.asyncio
+async def test_lock_contention_does_not_escalate_and_keeps_health_degraded(tmp_path):
+    """Verify advisory lock contention avoids failure escalation and reports DEGRADED health."""
+    from src.mdb_sync.core.fencing import LeaseConflictError
+    from src.mdb_sync.utils.health import _handle_http_request
+
+    fencing = MagicMock()
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(tmp_path / "Billing.mdb"),
+        failure_backoff_base_seconds=15.0,
+        failure_backoff_max_seconds=300.0,
+        lock_contention_poll_seconds=5.0,
+        checkpoint_path=str(tmp_path / "checkpoint.json"),
+    )
+
+    waited: list[float] = []
+
+    async def busy_lock_run_once(force: bool = False, *, include_heavy: bool | None = None):
+        raise LeaseConflictError("Another worker holds advisory lock")
+
+    async def fake_wait_or_stop(timeout: float) -> bool:
+        waited.append(timeout)
+        if len(waited) >= 5:
+            scheduler._stop_event.set()
+            return True
+        return False
+
+    scheduler.run_once = busy_lock_run_once  # type: ignore[method-assign]
+    scheduler._wait_or_stop = fake_wait_or_stop  # type: ignore[method-assign]
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.postgres_breaker.is_available", return_value=True):
+        await scheduler.start()
+
+    # Must sleep fixed 5.0s every time, never escalating to 15/30/60/120/240s, and never bump failures
+    assert waited == [5.0, 5.0, 5.0, 5.0, 5.0]
+    assert scheduler_state.consecutive_failures == 0
+    assert scheduler_state.last_cycle_status == "LEASE_CONFLICT"
+    assert scheduler_state.degraded is True
+
+    # Health stays up (HTTP 200, status="DEGRADED") while readiness returns 503 during degraded outage
+    with patch("src.mdb_sync.utils.health.check_postgres", AsyncMock(return_value=False)), \
+         patch("src.mdb_sync.utils.health.check_mdb", return_value=(True, "OK")), \
+         patch("src.mdb_sync.utils.health.check_control_plane", AsyncMock(return_value=(False, "Outage"))), \
+         patch.object(scheduler_state, "thread", MagicMock(is_alive=MagicMock(return_value=True))), \
+         patch.object(scheduler_state, "fencing_ok", True):
+        status_code, _, body = await _handle_http_request("/health")
+        ready_code, _, ready_body = await _handle_http_request("/readiness")
+
+    payload = json.loads(body.decode("utf-8"))
+    assert status_code == 200
+    assert payload["status"] == "DEGRADED"
+    assert payload["degraded"] is True
+    assert ready_code == 503
+    assert json.loads(ready_body.decode("utf-8"))["ready"] is False
+
+    scheduler_state.degraded = False
+    scheduler_state.degraded_reason = None
+    scheduler_state.last_error = None
+    scheduler_state.task = None
+
+
+@pytest.mark.asyncio
+async def test_atomic_checkpoint_restart_resumes_drifted_tables_only(pg_test_db, tmp_path):
+    """Verify atomic checkpoint resume reconciles only drifted/uncommitted tables and caches schema."""
+    from src.mdb_sync.core.replicator import atomic_write_json
+
+    pg_engine, _ = pg_test_db
+    mdb_file = tmp_path / "Billing.mdb"
+    _touch_mdb_file(str(mdb_file), b"ckpt-v1")
+    identity_file = tmp_path / "identity.json"
+    ckpt_file = tmp_path / "checkpoint.json"
+    fake_mdb = _build_sample_mdb()
+
+    fencing = NodeFencingManager(pg_engine, str(identity_file), "node-ckpt", lease_ttl_seconds=60)
+    sched1 = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        checkpoint_path=str(ckpt_file),
+        heavy_table_interval_seconds=0.05,
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        res1 = await sched1.run_once(force=True)
+        # Hot table BILL_MASTER runs before heavy table Bill_Detail
+        assert res1[0].table == "BILL_MASTER"
+        assert res1[-1].table == "Bill_Detail"
+        # Mutate stat and verify include_heavy=False skips heavy Bill_Detail while running hot tables
+        _touch_mdb_file(str(mdb_file), b"ckpt-v2")
+        res_hot = await sched1.run_once(force=False, include_heavy=False)
+        assert "Bill_Detail" not in [r.table for r in res_hot]
+        assert "BILL_MASTER" in [r.table for r in res_hot]
+
+        # Wait past heavy_table_interval_seconds; deferred heavy_due catches up automatically
+        await asyncio.sleep(0.06)
+        res_full = await sched1.run_once(force=False, include_heavy=True)
+        assert "Bill_Detail" in [r.table for r in res_full]
+
+        # Re-run on unchanged stat with reconcile: ensure_pg_schema is cached & skipped
+        with patch("src.mdb_sync.scheduler.sync_scheduler.ensure_pg_schema", new_callable=AsyncMock) as mock_schema:
+            sched1._last_sync_monotonic = 0.0
+            await sched1.run_once(force=False)
+            assert mock_schema.call_count == 0
+
+    # Simulate crash mid-cycle: BILL_MASTER & Composite_Items committed, Bill_Detail drifted/uncommitted
+    ckpt_data = json.loads(ckpt_file.read_text(encoding="utf-8"))
+    ckpt_data["in_progress"] = True
+    ckpt_data["last_committed_table"] = "Composite_Items"
+    ckpt_data["committed_tables"].pop("Bill_Detail", None)
+    atomic_write_json(str(ckpt_file), ckpt_data)
+
+    async with pg_engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE _mdb_rep.table_state SET status = 'FAILED' WHERE table_name = 'Bill_Detail'")
+        )
+
+    sched2 = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_driver="{Microsoft Access Driver (*.mdb, *.accdb)}",
+        mdb_conn_factory=lambda _snap: fake_mdb,
+        checkpoint_path=str(ckpt_file),
+        snapshot_dir=str(tmp_path / "snaps"),
+    )
+    with patch("src.mdb_sync.scheduler.sync_scheduler.get_engine", return_value=pg_engine):
+        resumed = await sched2.run_once(force=False)
+
+    assert [r.table for r in resumed] == ["Bill_Detail"]
+    final_ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+    assert final_ckpt["in_progress"] is False
+    assert "Bill_Detail" in final_ckpt["committed_tables"]
+
+
+def test_error_classification_and_log_deduplication():
+    """Verify Azure/ODBC/lock error classification and log deduplication with tracebacks on transition/exhaustion."""
+    import socket
+    from typing import Any
+
+    import asyncpg
+
+    from src.mdb_sync.core.fencing import LeaseConflictError
+    from src.mdb_sync.utils.errors import DeduplicatedErrorLogger, ErrorKind, classify_error
+
+    win64 = OSError("The specified network name is no longer available")
+    win64.winerror = 64  # type: ignore[attr-defined]
+    win121 = OSError("The semaphore timeout period has expired")
+    win121.winerror = 121  # type: ignore[attr-defined]
+
+    assert classify_error(win64) == ErrorKind.TRANSIENT_SINK
+    assert classify_error(win121) == ErrorKind.TRANSIENT_SINK
+    assert classify_error(socket.gaierror("getaddrinfo failed")) == ErrorKind.TRANSIENT_SINK
+    assert classify_error(asyncpg.ConnectionDoesNotExistError("closed")) == ErrorKind.TRANSIENT_SINK
+    assert classify_error(TimeoutError("timed out")) == ErrorKind.TRANSIENT_SINK
+    assert classify_error(LeaseConflictError("busy")) == ErrorKind.LOCK_CONTENTION
+    assert classify_error(pyodbc.Error("HY000", "odbc")) == ErrorKind.MDB_ODBC
+
+    logged: list[dict[str, Any]] = []
+
+    class _FakeLog:
+        def error(self, event: str, **kwargs: Any) -> None:
+            logged.append({"level": "error", "event": event, **kwargs})
+
+        def warning(self, event: str, **kwargs: Any) -> None:
+            logged.append({"level": "warning", "event": event, **kwargs})
+
+        def info(self, event: str, **kwargs: Any) -> None:
+            logged.append({"level": "info", "event": event, **kwargs})
+
+    fake_log = _FakeLog()
+    dedup = DeduplicatedErrorLogger(cooldown_seconds=60.0)
+
+    # First occurrence (transition): logged with exc_info
+    assert dedup.log_error(fake_log, key="sink:Win64", event="drop", exc=win64, now=100.0) is True
+    assert "exc_info" in logged[-1]
+
+    # Repeated within cooldown: suppressed
+    assert dedup.log_error(fake_log, key="sink:Win64", event="drop", exc=win64, now=110.0) is False
+    assert dedup.log_error(fake_log, key="sink:Win64", event="drop", exc=win64, now=120.0) is False
+    assert len(logged) == 1
+
+    # After cooldown expires: summary emitted WITH suppressed_repeats=2 and WITHOUT exc_info
+    assert dedup.log_error(fake_log, key="sink:Win64", event="drop", exc=win64, now=165.0) is True
+    assert logged[-1]["suppressed_repeats"] == 2
+    assert "exc_info" not in logged[-1]
+
+    # Exhaustion emits immediately WITH exc_info
+    assert dedup.log_error(fake_log, key="sink:Win64", event="exhausted", exc=win64, exhausted=True, now=166.0) is True
+    assert "exc_info" in logged[-1]
+
+    # Recovery logs summary cleanly
+    dedup.clear_state(fake_log, recovery_event="recovered")
+    assert logged[-1]["event"] == "recovered"
+
+
+
 

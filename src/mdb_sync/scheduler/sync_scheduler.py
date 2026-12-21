@@ -36,6 +36,7 @@ from src.mdb_sync.utils.errors import (
     ErrorKind,
     classify_error,
     is_schema_drift_error,
+    should_reset_pool_on_error,
     summarize_error,
 )
 from src.mdb_sync.utils.health import scheduler_state
@@ -403,6 +404,7 @@ class SyncScheduler:
         self._last_sync_monotonic: float = 0.0
         self._last_heavy_sync_monotonic: float = 0.0
         self._heavy_pending: bool = False
+        self._table_timeout_state: dict[str, tuple[int, float]] = {}
         raw_schema_stat = self.checkpoint.data.get("schema_verified_stat")
         if (
             isinstance(raw_schema_stat, list)
@@ -556,6 +558,43 @@ class SyncScheduler:
                     exc=exc,
                 )
 
+    def _is_table_in_backoff(self, table_name: str, now_mono: float | None = None) -> bool:
+        entry = self._table_timeout_state.get(table_name)
+        if entry is None:
+            return False
+        _, retry_after = entry
+        ts = time.monotonic() if now_mono is None else now_mono
+        return ts < retry_after
+
+    def _record_table_timeout(self, table_name: str, exc: Exception) -> float:
+        prev_count, _ = self._table_timeout_state.get(table_name, (0, 0.0))
+        new_count = prev_count + 1
+        base = max(0.0, float(settings.TABLE_TIMEOUT_BACKOFF_BASE_SECONDS))
+        cap = max(base, float(settings.TABLE_TIMEOUT_BACKOFF_MAX_SECONDS))
+        delay = min(cap, base * (2 ** (new_count - 1))) if base > 0.0 else 0.0
+        self._table_timeout_state[table_name] = (new_count, time.monotonic() + delay)
+        self._error_logger.log_error(
+            logger,
+            key=f"table_backoff:{table_name}:{type(exc).__name__}",
+            event="Table entered timeout backoff cooldown; continuing other tables",
+            level="warning",
+            exc=exc,
+            exhausted=True,
+            table=table_name,
+            consecutive_timeouts=new_count,
+            cooldown_seconds=round(delay, 2),
+        )
+        return delay
+
+    def _clear_table_backoff(self, table_name: str) -> None:
+        prev = self._table_timeout_state.pop(table_name, None)
+        if prev is not None:
+            logger.info(
+                "Table recovered from timeout backoff cooldown",
+                table=table_name,
+                prior_timeouts=prev[0],
+            )
+
     def _compute_sink_backoff(self, consecutive_failures: int) -> float:
         seq = settings.TABLE_RETRY_BACKOFFS or (2.0, 5.0, 10.0, 30.0)
         idx = min(max(0, consecutive_failures - 1), len(seq) - 1)
@@ -589,14 +628,23 @@ class SyncScheduler:
             and (now_mono - self._last_heavy_sync_monotonic) >= self.heavy_table_interval_seconds
         )
         resuming_interrupted = bool(self.checkpoint.data.get("in_progress"))
+        all_deferred_in_backoff = False
+        if resuming_interrupted and not force and not changed:
+            ckpt_committed = self.checkpoint.data.get("committed_tables", {})
+            backed_off = [
+                t for t, (_, until) in self._table_timeout_state.items() if now_mono < until
+            ]
+            if backed_off and all(t not in ckpt_committed for t in backed_off):
+                # Avoid hammering PostgreSQL immediately while deferred tables are cooling down
+                all_deferred_in_backoff = True
 
         if (
             not force
             and not changed
             and not reconcile_due
             and not heavy_due
-            and not resuming_interrupted
-            and scheduler_state.last_cycle_status == "SUCCESS"
+            and (not resuming_interrupted or all_deferred_in_backoff)
+            and scheduler_state.last_cycle_status in ("SUCCESS", "DEGRADED")
         ):
             self.fencing_manager.engine = get_engine()
             await self.fencing_manager.renew_lease(self.mdb_path)
@@ -730,12 +778,26 @@ class SyncScheduler:
                             )
                             self.checkpoint.begin_cycle(current_stat)
 
+                            timed_out_tables: list[str] = []
+                            skipped_backoff_tables: list[str] = []
+
                             def _on_committed(tbl: TableSchema, res: TableSyncResult) -> None:
+                                self._clear_table_backoff(tbl.name)
                                 self.checkpoint.record_table_committed(
                                     tbl.name,
                                     row_count=res.total_rows,
                                     last_max_pk=None,
                                 )
+
+                            def _skip_backoff(tbl: TableSchema) -> bool:
+                                if not force and self._is_table_in_backoff(tbl.name):
+                                    skipped_backoff_tables.append(tbl.name)
+                                    return True
+                                return False
+
+                            def _on_table_timeout(tbl: TableSchema, exc: Exception) -> None:
+                                timed_out_tables.append(tbl.name)
+                                self._record_table_timeout(tbl.name, exc)
 
                             try:
                                 results = await replicator.replicate_all(
@@ -747,6 +809,8 @@ class SyncScheduler:
                                     preempt_check=self._dirty_event.is_set
                                     if included_heavy and not force
                                     else None,
+                                    skip_table_check=_skip_backoff,
+                                    on_table_timeout=_on_table_timeout,
                                 )
                             except Exception as rep_exc:
                                 if is_schema_drift_error(rep_exc):
@@ -789,15 +853,26 @@ class SyncScheduler:
         self._last_synced_stat = current_stat
         self._last_sync_monotonic = time.monotonic()
         now_utc = datetime.now(timezone.utc)
+        deferred_tables = [
+            t for t, (_, until) in self._table_timeout_state.items()
+            if time.monotonic() < until
+        ]
         scheduler_state.last_cycle_completed_at = now_utc
         scheduler_state.last_cycle_monotonic = time.monotonic()
-        scheduler_state.last_cycle_status = "SUCCESS"
         scheduler_state.fencing_ok = True
-        scheduler_state.degraded = False
-        scheduler_state.degraded_reason = None
         scheduler_state.tables_synced = len(results)
         scheduler_state.consecutive_failures = 0
         scheduler_state.last_error = None
+        if deferred_tables:
+            scheduler_state.last_cycle_status = "DEGRADED"
+            scheduler_state.degraded = True
+            scheduler_state.degraded_reason = (
+                f"Tables in timeout backoff: {', '.join(sorted(deferred_tables))}"
+            )
+        else:
+            scheduler_state.last_cycle_status = "SUCCESS"
+            scheduler_state.degraded = False
+            scheduler_state.degraded_reason = None
         REPLICATOR_LAST_SYNC_LAG_SECONDS.set(0.0)
         logger.info(
             "MDB replication cycle completed",
@@ -925,16 +1000,31 @@ class SyncScheduler:
                             self._schema_drift_flagged = True
                             self.checkpoint.invalidate_schema_cache()
                         backoff = self._compute_sink_backoff(consecutive_failures)
-                        self._error_logger.log_error(
-                            logger,
-                            key=f"sink_outage:{type(exc).__name__}",
-                            event="PostgreSQL sink outage; resetting async pool and keeping health degraded",
-                            level="error",
-                            exc=exc,
-                            consecutive_failures=consecutive_failures,
-                            backoff_seconds=round(backoff, 2),
-                        )
-                        await self._reset_sink_pool_and_probe()
+                        if should_reset_pool_on_error(exc):
+                            self._error_logger.log_error(
+                                logger,
+                                key=f"sink_outage:{type(exc).__name__}",
+                                event="PostgreSQL sink outage; resetting async pool and keeping health degraded",
+                                level="error",
+                                exc=exc,
+                                consecutive_failures=consecutive_failures,
+                                backoff_seconds=round(backoff, 2),
+                            )
+                            await self._reset_sink_pool_and_probe()
+                        else:
+                            self._error_logger.log_error(
+                                logger,
+                                key=f"sink_timeout:{type(exc).__name__}",
+                                event="PostgreSQL command/query timeout; probing connection before pool reset",
+                                level="warning",
+                                exc=exc,
+                                consecutive_failures=consecutive_failures,
+                                backoff_seconds=round(backoff, 2),
+                            )
+                            try:
+                                await verify_connection(timeout=settings.DB_CONNECT_TIMEOUT)
+                            except Exception:
+                                await self._reset_sink_pool_and_probe()
                         await self._wait_or_stop(backoff)
                         continue
 

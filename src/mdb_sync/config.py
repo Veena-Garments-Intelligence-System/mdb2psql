@@ -131,6 +131,9 @@ class Settings(BaseSettings):
     FAILURE_BACKOFF_BASE_SECONDS: float = 15.0
     FAILURE_BACKOFF_MAX_SECONDS: float = 300.0
     TABLE_RETRY_BACKOFFS: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
+    TABLE_TIMEOUT_RETRIES: int = 1
+    TABLE_TIMEOUT_BACKOFF_BASE_SECONDS: float = 60.0
+    TABLE_TIMEOUT_BACKOFF_MAX_SECONDS: float = 300.0
     LOCK_CONTENTION_POLL_SECONDS: float = 5.0
     ERROR_LOG_COOLDOWN_SECONDS: float = 60.0
     CHECKPOINT_PATH: str | None = None
@@ -139,6 +142,7 @@ class Settings(BaseSettings):
     HEAVY_TABLE_INTERVAL_SECONDS: float = 20.0
     RECONCILE_TAIL_WINDOW: int = 5000
     BATCH_SIZE: int = 1000
+    COPY_BATCH_SIZE: int = 5000
 
     # DB Connection Pool & Timeout Hardening
     DB_POOL_SIZE: int = 5
@@ -147,6 +151,7 @@ class Settings(BaseSettings):
     DB_POOL_TIMEOUT: int = 30
     DB_CONNECT_TIMEOUT: int = 10
     DB_COMMAND_TIMEOUT_SECONDS: float = 60.0
+    DB_COPY_TIMEOUT_SECONDS: float = 120.0
     DB_STATEMENT_TIMEOUT_MS: int = 30000
     DB_SINK_STATEMENT_TIMEOUT_MS: int = 120000
     DB_LOCK_TIMEOUT_MS: int = 5000

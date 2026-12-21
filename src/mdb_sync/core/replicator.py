@@ -28,6 +28,8 @@ from src.mdb_sync.utils.errors import (
     ErrorKind,
     classify_error,
     is_schema_drift_error,
+    is_timeout_error,
+    should_reset_pool_on_error,
     summarize_error,
 )
 from src.mdb_sync.utils.health import scheduler_state
@@ -308,6 +310,9 @@ class PureMirrorReplicator:
         engine_getter: Callable[[], AsyncEngine] | None = None,
         on_transient_sink_error: Callable[[], Awaitable[Any]] | None = None,
         retry_backoffs: tuple[float, ...] | None = None,
+        timeout_retries: int | None = None,
+        copy_batch_size: int | None = None,
+        copy_timeout_seconds: float | None = None,
         error_logger: DeduplicatedErrorLogger | None = None,
     ):
         self.engine = engine
@@ -315,6 +320,17 @@ class PureMirrorReplicator:
         self._on_transient_sink_error = on_transient_sink_error
         self.retry_backoffs = (
             retry_backoffs if retry_backoffs is not None else settings.TABLE_RETRY_BACKOFFS
+        )
+        self.timeout_retries = (
+            timeout_retries if timeout_retries is not None else settings.TABLE_TIMEOUT_RETRIES
+        )
+        self.copy_batch_size = (
+            copy_batch_size if copy_batch_size is not None else settings.COPY_BATCH_SIZE
+        )
+        self.copy_timeout_seconds = (
+            copy_timeout_seconds
+            if copy_timeout_seconds is not None
+            else settings.DB_COPY_TIMEOUT_SECONDS
         )
         self.error_logger = error_logger or DeduplicatedErrorLogger(settings.ERROR_LOG_COOLDOWN_SECONDS)
         self.batch_size = batch_size
@@ -382,6 +398,44 @@ class PureMirrorReplicator:
         raw_wrapper = await pg_conn.get_raw_connection()
         return raw_wrapper.driver_connection
 
+    async def _copy_records_chunked(
+        self,
+        raw_conn: Any,
+        table_name: str,
+        records: list[tuple[Any, ...]],
+        columns: list[str],
+        *,
+        schema_name: str | None = None,
+        stop_check: Callable[[], bool] | None = None,
+    ) -> None:
+        """Streams records via asyncpg COPY IN in bounded chunks with an explicit timeout."""
+        if not records:
+            return
+        chunk_size = max(1, int(self.copy_batch_size))
+        timeout = (
+            float(self.copy_timeout_seconds)
+            if self.copy_timeout_seconds is not None and self.copy_timeout_seconds > 0
+            else None
+        )
+        for i in range(0, len(records), chunk_size):
+            if stop_check and stop_check():
+                raise RuntimeError(f"Stop requested during chunked COPY into {table_name}")
+            chunk = records[i : i + chunk_size]
+            kwargs: dict[str, Any] = {
+                "records": chunk,
+                "columns": columns,
+            }
+            if schema_name is not None:
+                kwargs["schema_name"] = schema_name
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            try:
+                await raw_conn.copy_records_to_table(table_name, **kwargs)
+            except TypeError:
+                # Compatibility fallback for minimal test doubles without timeout kwarg.
+                kwargs.pop("timeout", None)
+                await raw_conn.copy_records_to_table(table_name, **kwargs)
+
     async def _sleep_interruptible(
         self,
         seconds: float,
@@ -411,6 +465,7 @@ class PureMirrorReplicator:
         """Retries transient PostgreSQL sink drops per-table with jittered backoff (2s->5s->10s->30s)."""
         backoffs = self.retry_backoffs
         max_attempts = 1 + len(backoffs)
+        timeout_max_attempts = 1 + max(0, int(self.timeout_retries))
 
         for attempt in range(1, max_attempts + 1):
             try:
@@ -428,7 +483,11 @@ class PureMirrorReplicator:
                 if is_schema_drift_error(exc):
                     raise
                 kind = classify_error(exc)
-                if kind != ErrorKind.TRANSIENT_SINK or attempt >= max_attempts:
+                table_timeout = is_timeout_error(exc)
+                effective_max_attempts = (
+                    min(max_attempts, timeout_max_attempts) if table_timeout else max_attempts
+                )
+                if kind != ErrorKind.TRANSIENT_SINK or attempt >= effective_max_attempts:
                     if attempt > 1 or kind == ErrorKind.TRANSIENT_SINK:
                         self.error_logger.log_error(
                             logger,
@@ -439,7 +498,8 @@ class PureMirrorReplicator:
                             table=table_name,
                             step=step_name,
                             attempt=attempt,
-                            max_attempts=max_attempts,
+                            max_attempts=effective_max_attempts,
+                            table_timeout=table_timeout,
                         )
                     raise
 
@@ -449,32 +509,47 @@ class PureMirrorReplicator:
                 scheduler_state.degraded = True
                 scheduler_state.degraded_reason = f"{table_name}: {summarize_error(exc)}"
 
-                self.error_logger.log_error(
-                    logger,
-                    key=f"sink:{type(exc).__name__}",
-                    event="Transient PostgreSQL sink drop; resetting pool and retrying table",
-                    level="warning",
-                    exc=exc,
-                    exhausted=False,
-                    table=table_name,
-                    step=step_name,
-                    attempt=attempt,
-                    max_attempts=max_attempts,
-                    retry_in_seconds=round(jittered, 2),
-                )
-
-                if self._on_transient_sink_error is not None:
-                    try:
-                        await self._on_transient_sink_error()
-                    except Exception as reset_exc:
-                        self.error_logger.log_error(
-                            logger,
-                            key=f"sink_verify:{type(reset_exc).__name__}",
-                            event="PostgreSQL pool verification failed during outage; continuing retry",
-                            level="warning",
-                            exc=reset_exc,
-                            table=table_name,
-                        )
+                reset_pool = should_reset_pool_on_error(exc)
+                if reset_pool:
+                    self.error_logger.log_error(
+                        logger,
+                        key=f"sink:{type(exc).__name__}",
+                        event="Transient PostgreSQL sink drop; resetting pool and retrying table",
+                        level="warning",
+                        exc=exc,
+                        exhausted=False,
+                        table=table_name,
+                        step=step_name,
+                        attempt=attempt,
+                        max_attempts=effective_max_attempts,
+                        retry_in_seconds=round(jittered, 2),
+                    )
+                    if self._on_transient_sink_error is not None:
+                        try:
+                            await self._on_transient_sink_error()
+                        except Exception as reset_exc:
+                            self.error_logger.log_error(
+                                logger,
+                                key=f"sink_verify:{type(reset_exc).__name__}",
+                                event="PostgreSQL pool verification failed during outage; continuing retry",
+                                level="warning",
+                                exc=reset_exc,
+                                table=table_name,
+                            )
+                else:
+                    self.error_logger.log_error(
+                        logger,
+                        key=f"sink_timeout:{table_name}:{type(exc).__name__}",
+                        event="Table sink step timed out; skipping global pool reset and retrying table",
+                        level="warning",
+                        exc=exc,
+                        exhausted=False,
+                        table=table_name,
+                        step=step_name,
+                        attempt=attempt,
+                        max_attempts=effective_max_attempts,
+                        retry_in_seconds=round(jittered, 2),
+                    )
 
                 if await self._sleep_interruptible(jittered, stop_check=stop_check):
                     raise
@@ -524,7 +599,10 @@ class PureMirrorReplicator:
 
         # 1. Short read-only PostgreSQL fetch (closed before scanning Access)
         async def _read_remote_state() -> tuple[Any, dict[bytes, tuple[Any, bytes]]]:
-            async with self._active_engine().connect() as pg_conn:
+            async with self._active_engine().begin() as pg_conn:
+                await pg_conn.execute(
+                    text(f"SET LOCAL statement_timeout = '{settings.DB_SINK_STATEMENT_TIMEOUT_MS}'")
+                )
                 state_row = (
                     await pg_conn.execute(
                         text(
@@ -538,10 +616,22 @@ class PureMirrorReplicator:
                     )
                 ).fetchone()
                 raw_conn = await self._get_raw_asyncpg_conn(pg_conn)
-                hash_rows = await raw_conn.fetch(
-                    "SELECT pk_hash, pk_values, row_hash FROM _mdb_rep.row_hashes WHERE table_name = $1",
-                    table.name,
+                fetch_timeout = (
+                    float(self.copy_timeout_seconds)
+                    if self.copy_timeout_seconds is not None and self.copy_timeout_seconds > 0
+                    else None
                 )
+                try:
+                    hash_rows = await raw_conn.fetch(
+                        "SELECT pk_hash, pk_values, row_hash FROM _mdb_rep.row_hashes WHERE table_name = $1",
+                        table.name,
+                        timeout=fetch_timeout,
+                    )
+                except TypeError:
+                    hash_rows = await raw_conn.fetch(
+                        "SELECT pk_hash, pk_values, row_hash FROM _mdb_rep.row_hashes WHERE table_name = $1",
+                        table.name,
+                    )
             hashes: dict[bytes, tuple[Any, bytes]] = {}
             for r in hash_rows:
                 raw_pk_val = r["pk_values"]
@@ -673,11 +763,13 @@ class PureMirrorReplicator:
 
                 if to_insert:
                     col_names = [c.name for c in table.columns]
-                    await raw_conn.copy_records_to_table(
+                    await self._copy_records_chunked(
+                        raw_conn,
                         table.name,
+                        [row for _, _, row, _ in to_insert],
+                        col_names,
                         schema_name="public",
-                        records=[row for _, _, row, _ in to_insert],
-                        columns=col_names,
+                        stop_check=stop_check,
                     )
                     upsert_hash_sql = """
                         INSERT INTO _mdb_rep.row_hashes (table_name, pk_hash, pk_values, row_hash)
@@ -832,11 +924,13 @@ class PureMirrorReplicator:
                 if not target_has_rows:
                     deleted_count = 0
                     if rows:
-                        await raw_conn.copy_records_to_table(
+                        await self._copy_records_chunked(
+                            raw_conn,
                             table.name,
+                            rows,
+                            col_names,
                             schema_name="public",
-                            records=rows,
-                            columns=col_names,
+                            stop_check=stop_check,
                         )
                     inserted_count = total_rows
                 else:
@@ -845,10 +939,12 @@ class PureMirrorReplicator:
                     )
 
                     if rows:
-                        await raw_conn.copy_records_to_table(
+                        await self._copy_records_chunked(
+                            raw_conn,
                             "_tmp_mirror",
-                            records=rows,
-                            columns=col_names,
+                            rows,
+                            col_names,
+                            stop_check=stop_check,
                         )
 
                     del_status = await raw_conn.execute(
@@ -991,6 +1087,8 @@ class PureMirrorReplicator:
         stop_check: Callable[[], bool] | None = None,
         on_table_committed: Callable[[TableSchema, TableSyncResult], None] | None = None,
         preempt_check: Callable[[], bool] | None = None,
+        skip_table_check: Callable[[TableSchema], bool] | None = None,
+        on_table_timeout: Callable[[TableSchema, Exception], None] | None = None,
     ) -> list[TableSyncResult]:
         """Sequentially replicates every table in catalog, committing each table atomically."""
         cycle_start = time.monotonic()
@@ -1001,6 +1099,12 @@ class PureMirrorReplicator:
             if stop_check and stop_check():
                 logger.warning("Stop requested mid-cycle; halting remaining tables")
                 break
+            if skip_table_check and skip_table_check(table):
+                logger.info(
+                    "Skipping table currently in timeout backoff cooldown",
+                    table=table.name,
+                )
+                continue
             if (
                 preempt_check
                 and table.name.casefold() in heavy_set
@@ -1011,9 +1115,15 @@ class PureMirrorReplicator:
                     table=table.name,
                 )
                 break
-            res = await self.replicate_table(
-                mdb_conn, table, is_mdbtools=is_mdbtools, stop_check=stop_check
-            )
+            try:
+                res = await self.replicate_table(
+                    mdb_conn, table, is_mdbtools=is_mdbtools, stop_check=stop_check
+                )
+            except Exception as exc:
+                if on_table_timeout is not None and is_timeout_error(exc):
+                    on_table_timeout(table, exc)
+                    continue
+                raise
             results.append(res)
             if on_table_committed is not None:
                 on_table_committed(table, res)

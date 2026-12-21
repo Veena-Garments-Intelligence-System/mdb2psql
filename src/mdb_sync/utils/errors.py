@@ -146,6 +146,83 @@ def classify_error(exc: BaseException) -> ErrorKind:
     return ErrorKind.UNEXPECTED
 
 
+_CONNECTION_DROP_ASYNCPG_TYPES = tuple(
+    t
+    for t in (
+        getattr(asyncpg, "PostgresConnectionError", None),
+        getattr(asyncpg, "ConnectionDoesNotExistError", None),
+        getattr(asyncpg, "CannotConnectNowError", None),
+        getattr(asyncpg, "TooManyConnectionsError", None),
+        getattr(asyncpg, "ConnectionFailureError", None),
+    )
+    if t is not None
+)
+_TIMEOUT_ASYNCPG_TYPES = tuple(
+    t
+    for t in (getattr(asyncpg, "QueryCanceledError", None),)
+    if t is not None
+)
+
+
+def is_connection_drop_error(exc: BaseException) -> bool:
+    """Returns True when the exception chain indicates a broken/dropped database connection."""
+    for item in _iter_exception_chain(exc):
+        if _CONNECTION_DROP_ASYNCPG_TYPES and isinstance(item, _CONNECTION_DROP_ASYNCPG_TYPES):
+            return True
+        if isinstance(item, (ConnectionError, socket.gaierror)):
+            return True
+        if isinstance(item, DBAPIError) and getattr(item, "connection_invalidated", False):
+            return True
+        if isinstance(item, OSError) and not isinstance(item, TimeoutError):
+            winerr = getattr(item, "winerror", None)
+            if winerr in _TRANSIENT_WINERRORS or item.errno in _TRANSIENT_ERRNOS:
+                return True
+        msg_lower = str(item).lower()
+        if any(
+            marker in msg_lower
+            for marker in (
+                "winerror 64",
+                "winerror 121",
+                "connectiondoesnotexisterror",
+                "connection does not exist",
+                "getaddrinfo",
+                "connection was closed",
+                "connection reset",
+                "broken pipe",
+                "network name is no longer available",
+                "semaphore timeout period has expired",
+                "could not connect to server",
+                "server closed the connection unexpectedly",
+                "terminating connection due to administrator command",
+                "cannot connect now",
+            )
+        ):
+            return True
+    return False
+
+
+def is_timeout_error(exc: BaseException) -> bool:
+    """Returns True for query/command timeouts that are not underlying connection drops."""
+    if is_connection_drop_error(exc):
+        return False
+    for item in _iter_exception_chain(exc):
+        if isinstance(item, TimeoutError):
+            return True
+        if _TIMEOUT_ASYNCPG_TYPES and isinstance(item, _TIMEOUT_ASYNCPG_TYPES):
+            return True
+        pgcode = getattr(item, "pgcode", None) or getattr(item, "sqlstate", None)
+        if pgcode == "57014":  # query_canceled / statement_timeout
+            return True
+    return False
+
+
+def should_reset_pool_on_error(exc: BaseException) -> bool:
+    """Returns True only when a sink error warrants tearing down the global connection pool."""
+    if classify_error(exc) != ErrorKind.TRANSIENT_SINK:
+        return False
+    return not is_timeout_error(exc)
+
+
 def is_schema_drift_error(exc: BaseException) -> bool:
     """Returns True when PostgreSQL reports a missing table/column indicating cached schema drifted."""
     undefined_types = tuple(

@@ -176,3 +176,66 @@ async def test_replicate_all_isolates_table_timeout_with_backoff(tmp_path):
     # Clearing on recovery removes cooldown
     scheduler._clear_table_backoff("Bill_Detail")
     assert scheduler._is_table_in_backoff("Bill_Detail") is False
+
+
+@pytest.mark.asyncio
+async def test_exec_with_timeout_passes_timeout_and_falls_back():
+    calls: list[dict[str, Any]] = []
+
+    class _RawWithTimeout:
+        async def execute(self, query: str, *args: Any, timeout: float | None = None) -> str:
+            calls.append({"query": query, "args": args, "timeout": timeout})
+            return "DELETE 3"
+
+    class _RawWithoutTimeout:
+        async def execute(self, query: str, *args: Any) -> str:
+            calls.append({"query": query, "args": args, "timeout": None})
+            return "DELETE 1"
+
+    replicator = PureMirrorReplicator(engine=MagicMock(), copy_timeout_seconds=120.0)
+    res1 = await replicator._exec_with_timeout(_RawWithTimeout(), "ANALYZE _tmp_t")
+    res2 = await replicator._exec_with_timeout(_RawWithoutTimeout(), "ANALYZE _tmp_s")
+
+    assert res1 == "DELETE 3"
+    assert res2 == "DELETE 1"
+    assert calls[0]["timeout"] == 120.0
+    assert calls[1]["timeout"] is None
+
+
+@pytest.mark.asyncio
+async def test_run_once_skips_odbc_when_only_deferred_table_is_in_cooldown(tmp_path):
+    mdb_file = tmp_path / "Billing.mdb"
+    mdb_file.write_bytes(b"mdb-stable")
+
+    fencing = MagicMock()
+    fencing.renew_lease = AsyncMock()
+    odbc_calls = 0
+
+    def fail_if_opened(_path: str) -> Any:
+        nonlocal odbc_calls
+        odbc_calls += 1
+        raise AssertionError("MDB ODBC should not be opened while deferred table is in cooldown")
+
+    scheduler = SyncScheduler(
+        fencing_manager=fencing,
+        mdb_path=str(mdb_file),
+        mdb_conn_factory=fail_if_opened,
+        checkpoint_path=str(tmp_path / "checkpoint.json"),
+        heavy_table_interval_seconds=20.0,
+        force_reconcile_seconds=60.0,
+    )
+    st = mdb_file.stat()
+    scheduler._last_synced_stat = (st.st_size, st.st_mtime_ns)
+    scheduler._last_sync_monotonic = 0.0  # force reconcile_due=True
+    scheduler._last_heavy_sync_monotonic = 0.0  # force heavy_due=True
+    scheduler._heavy_pending = True
+    scheduler.checkpoint.data["in_progress"] = True
+    scheduler.checkpoint.data["committed_tables"] = {"BILL_MASTER": {"row_count": 1}}
+    scheduler_state.last_cycle_status = "DEGRADED"
+    scheduler._record_table_timeout("Bill_Detail", TimeoutError("copy_in timed out"))
+
+    res = await scheduler.run_once(force=False)
+    assert res == []
+    assert odbc_calls == 0
+    fencing.renew_lease.assert_awaited_once()
+

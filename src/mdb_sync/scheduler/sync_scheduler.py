@@ -566,6 +566,13 @@ class SyncScheduler:
         ts = time.monotonic() if now_mono is None else now_mono
         return ts < retry_after
 
+    def _earliest_table_backoff_remaining(self, now_mono: float | None = None) -> float | None:
+        if not self._table_timeout_state:
+            return None
+        ts = time.monotonic() if now_mono is None else now_mono
+        remaining = [until - ts for _, until in self._table_timeout_state.values() if until > ts]
+        return min(remaining) if remaining else None
+
     def _record_table_timeout(self, table_name: str, exc: Exception) -> float:
         prev_count, _ = self._table_timeout_state.get(table_name, (0, 0.0))
         new_count = prev_count + 1
@@ -629,14 +636,17 @@ class SyncScheduler:
         )
         resuming_interrupted = bool(self.checkpoint.data.get("in_progress"))
         all_deferred_in_backoff = False
-        if resuming_interrupted and not force and not changed:
+        if not force and not changed and self._table_timeout_state:
             ckpt_committed = self.checkpoint.data.get("committed_tables", {})
-            backed_off = [
+            active_backed_off = [
                 t for t, (_, until) in self._table_timeout_state.items() if now_mono < until
             ]
-            if backed_off and all(t not in ckpt_committed for t in backed_off):
-                # Avoid hammering PostgreSQL immediately while deferred tables are cooling down
+            if active_backed_off and all(t not in ckpt_committed for t in active_backed_off):
+                # Avoid re-opening MDB via ODBC every 10-20s while deferred tables are cooling down.
                 all_deferred_in_backoff = True
+                heavy_due = False
+                if resuming_interrupted:
+                    reconcile_due = False
 
         if (
             not force
@@ -776,6 +786,17 @@ class SyncScheduler:
                             included_heavy = any(
                                 t.name.casefold() in heavy_set for t in selected_catalog
                             )
+                            if (
+                                not force
+                                and not changed
+                                and selected_catalog
+                                and all(self._is_table_in_backoff(t.name) for t in selected_catalog)
+                            ):
+                                logger.debug(
+                                    "All remaining selected tables are in timeout backoff cooldown; skipping cycle",
+                                    tables=[t.name for t in selected_catalog],
+                                )
+                                return []
                             self.checkpoint.begin_cycle(current_stat)
 
                             timed_out_tables: list[str] = []

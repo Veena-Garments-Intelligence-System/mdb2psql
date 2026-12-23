@@ -436,6 +436,25 @@ class PureMirrorReplicator:
                 kwargs.pop("timeout", None)
                 await raw_conn.copy_records_to_table(table_name, **kwargs)
 
+    async def _exec_with_timeout(
+        self,
+        raw_conn: Any,
+        query: str,
+        *args: Any,
+    ) -> Any:
+        """Executes an asyncpg query with explicit copy/sink timeout (safe fallback for mocks)."""
+        timeout = (
+            float(self.copy_timeout_seconds)
+            if self.copy_timeout_seconds is not None and self.copy_timeout_seconds > 0
+            else None
+        )
+        if timeout is None:
+            return await raw_conn.execute(query, *args)
+        try:
+            return await raw_conn.execute(query, *args, timeout=timeout)
+        except TypeError:
+            return await raw_conn.execute(query, *args)
+
     async def _sleep_interruptible(
         self,
         seconds: float,
@@ -901,10 +920,7 @@ class PureMirrorReplicator:
         col_names = [c.name for c in table.columns]
         bare_cols = ", ".join(quote_ident(c.name) for c in table.columns)
         s_cols = ", ".join(f"s.{quote_ident(c.name)}" for c in table.columns)
-        match_expr = " AND ".join(
-            f"t.{quote_ident(c.name)} IS NOT DISTINCT FROM s.{quote_ident(c.name)}"
-            for c in table.columns
-        )
+        row_hash_expr = f"md5(ROW({bare_cols})::text)::uuid"
 
         # 2. Short atomic per-table sink commit (rolls back ONLY this table on drop)
         async def _commit_multiset() -> TableSyncResult:
@@ -934,8 +950,9 @@ class PureMirrorReplicator:
                         )
                     inserted_count = total_rows
                 else:
-                    await raw_conn.execute(
-                        f"CREATE TEMP TABLE _tmp_mirror (LIKE {q_table}) ON COMMIT DROP"
+                    await self._exec_with_timeout(
+                        raw_conn,
+                        f"CREATE TEMP TABLE _tmp_mirror (LIKE {q_table}) ON COMMIT DROP",
                     )
 
                     if rows:
@@ -947,60 +964,68 @@ class PureMirrorReplicator:
                             stop_check=stop_check,
                         )
 
-                    del_status = await raw_conn.execute(
+                    # Build compact (tid, 16-byte uuid hash, dup ordinal) temp tables ONCE.
+                    # Partitioning by a single fixed-width UUID avoids multi-column disk sorts
+                    # across wide rows and eliminates duplicate double-CTE scans for DELETE/INSERT.
+                    await self._exec_with_timeout(
+                        raw_conn,
                         f"""
-                        WITH target_numbered AS (
-                            SELECT ctid AS _ctid,
-                                   {bare_cols},
-                                   md5(ROW({bare_cols})::text) AS _row_md5,
-                                   ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
+                        CREATE TEMP TABLE _tmp_t ON COMMIT DROP AS
+                        SELECT ctid AS _ctid,
+                               _h,
+                               ROW_NUMBER() OVER (PARTITION BY _h ORDER BY ctid)::integer AS _rn
+                        FROM (
+                            SELECT ctid, {row_hash_expr} AS _h
                             FROM {q_table}
-                        ),
-                        src_numbered AS (
-                            SELECT {bare_cols},
-                                   md5(ROW({bare_cols})::text) AS _row_md5,
-                                   ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
+                        ) t
+                        """,
+                    )
+                    await self._exec_with_timeout(
+                        raw_conn,
+                        f"""
+                        CREATE TEMP TABLE _tmp_s ON COMMIT DROP AS
+                        SELECT ctid AS _ctid,
+                               _h,
+                               ROW_NUMBER() OVER (PARTITION BY _h ORDER BY ctid)::integer AS _rn
+                        FROM (
+                            SELECT ctid, {row_hash_expr} AS _h
                             FROM _tmp_mirror
-                        ),
-                        to_delete AS (
-                            SELECT t._ctid
-                            FROM target_numbered t
-                            LEFT JOIN src_numbered s
-                              ON t._row_md5 = s._row_md5
-                             AND t._rn = s._rn
-                             AND {match_expr}
-                            WHERE s._rn IS NULL
-                        )
+                        ) s
+                        """,
+                    )
+                    await self._exec_with_timeout(raw_conn, "ANALYZE _tmp_t")
+                    await self._exec_with_timeout(raw_conn, "ANALYZE _tmp_s")
+
+                    del_status = await self._exec_with_timeout(
+                        raw_conn,
+                        f"""
                         DELETE FROM {q_table} tgt
-                        USING to_delete d
+                        USING (
+                            SELECT t._ctid
+                            FROM _tmp_t t
+                            LEFT JOIN _tmp_s s
+                              ON t._h = s._h
+                             AND t._rn = s._rn
+                            WHERE s._ctid IS NULL
+                        ) d
                         WHERE tgt.ctid = d._ctid
-                        """
+                        """,
                     )
                     deleted_count = _parse_asyncpg_rowcount(del_status)
 
-                    ins_status = await raw_conn.execute(
+                    ins_status = await self._exec_with_timeout(
+                        raw_conn,
                         f"""
-                        WITH target_numbered AS (
-                            SELECT {bare_cols},
-                                   md5(ROW({bare_cols})::text) AS _row_md5,
-                                   ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
-                            FROM {q_table}
-                        ),
-                        src_numbered AS (
-                            SELECT {bare_cols},
-                                   md5(ROW({bare_cols})::text) AS _row_md5,
-                                   ROW_NUMBER() OVER (PARTITION BY {bare_cols} ORDER BY ctid) AS _rn
-                            FROM _tmp_mirror
-                        )
                         INSERT INTO {q_table} ({bare_cols})
                         SELECT {s_cols}
-                        FROM src_numbered s
-                        LEFT JOIN target_numbered t
-                          ON s._row_md5 = t._row_md5
-                         AND s._rn = t._rn
-                         AND {match_expr}
-                        WHERE t._rn IS NULL
-                        """
+                        FROM _tmp_s sm
+                        LEFT JOIN _tmp_t t
+                          ON sm._h = t._h
+                         AND sm._rn = t._rn
+                        JOIN _tmp_mirror s
+                          ON s.ctid = sm._ctid
+                        WHERE t._ctid IS NULL
+                        """,
                     )
                     inserted_count = _parse_asyncpg_rowcount(ins_status)
 

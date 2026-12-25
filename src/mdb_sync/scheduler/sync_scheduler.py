@@ -25,6 +25,7 @@ from src.mdb_sync.core.replicator import (
 )
 from src.mdb_sync.core.snapshot import SnapshotManager
 from src.mdb_sync.infrastructure.postgres.database import (
+    SinkConnectionError,
     get_engine,
     recreate_db_engine,
     verify_connection,
@@ -394,6 +395,10 @@ class SyncScheduler:
             else settings.ERROR_LOG_COOLDOWN_SECONDS
         )
         self._error_logger = DeduplicatedErrorLogger(cooldown)
+        self._sink_unreachable_since: float | None = None
+        self._sink_unreachable_failures: int = 0
+        self._sink_unreachable_suppressed: int = 0
+        self._sink_unreachable_heartbeat_every: int = 5
 
         self._stop_event = asyncio.Event()
         self._dirty_event = asyncio.Event()
@@ -955,6 +960,20 @@ class SyncScheduler:
                     else:
                         await self.run_once(force=False, include_heavy=heavy_ready)
                     first_run = False
+                    if self._sink_unreachable_since is not None:
+                        outage_duration = round(time.monotonic() - self._sink_unreachable_since, 1)
+                        outage_failures = self._sink_unreachable_failures
+                        suppressed = self._sink_unreachable_suppressed
+                        self._sink_unreachable_since = None
+                        self._sink_unreachable_failures = 0
+                        self._sink_unreachable_suppressed = 0
+                        logger.info(
+                            "PostgreSQL sink connectivity restored",
+                            state="recovered",
+                            outage_duration_seconds=outage_duration,
+                            failure_count=outage_failures,
+                            suppressed_repeats=suppressed,
+                        )
                     if consecutive_failures > 0 or scheduler_state.degraded:
                         self._error_logger.clear_state(
                             logger,
@@ -995,6 +1014,52 @@ class SyncScheduler:
                     consecutive_failures += 1
                     scheduler_state.consecutive_failures = consecutive_failures
                     scheduler_state.last_error = summary
+
+                    if isinstance(exc, SinkConnectionError):
+                        now_mono = time.monotonic()
+                        is_transition = self._sink_unreachable_since is None
+                        if is_transition:
+                            self._sink_unreachable_since = now_mono
+                            self._sink_unreachable_failures = 0
+                            self._sink_unreachable_suppressed = 0
+                        self._sink_unreachable_failures += 1
+
+                        backoff = self._compute_sink_backoff(consecutive_failures)
+                        scheduler_state.last_cycle_status = "sink_unreachable"
+                        scheduler_state.degraded = True
+                        scheduler_state.degraded_reason = (
+                            f"sink_unreachable: {exc.host}:{exc.port} ({exc.error_type})"
+                        )
+                        if is_transition:
+                            logger.warning(
+                                "PostgreSQL sink unreachable; entering backoff without pool reset",
+                                state="sink_unreachable",
+                                host=exc.host,
+                                port=exc.port,
+                                error_type=exc.error_type,
+                                next_retry_seconds=round(backoff, 2),
+                                consecutive_failures=consecutive_failures,
+                            )
+                        elif self._sink_unreachable_failures % self._sink_unreachable_heartbeat_every == 0:
+                            outage_seconds = round(now_mono - self._sink_unreachable_since, 1)
+                            logger.warning(
+                                "PostgreSQL sink still unreachable",
+                                state="sink_unreachable",
+                                host=exc.host,
+                                port=exc.port,
+                                error_type=exc.error_type,
+                                consecutive_failures=consecutive_failures,
+                                outage_failures=self._sink_unreachable_failures,
+                                suppressed_repeats=self._sink_unreachable_suppressed,
+                                outage_duration_seconds=outage_seconds,
+                                next_retry_seconds=round(backoff, 2),
+                            )
+                            self._sink_unreachable_suppressed = 0
+                        else:
+                            self._sink_unreachable_suppressed += 1
+
+                        await self._wait_or_stop(backoff)
+                        continue
 
                     if kind == ErrorKind.MDB_ODBC:
                         scheduler_state.last_cycle_status = "MDB_ERROR"

@@ -10,6 +10,7 @@ from typing import Any, AsyncIterator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from src.mdb_sync.infrastructure.postgres.database import wrap_connect_error
 from src.mdb_sync.logging_config import get_logger
 from src.mdb_sync.utils.metrics import REPLICATOR_FENCING_OK
 
@@ -297,12 +298,31 @@ class NodeFencingManager:
         await conn.commit()
         REPLICATOR_FENCING_OK.set(1)
 
+    @asynccontextmanager
+    async def _open_connection(self) -> AsyncIterator[AsyncConnection]:
+        """Opens a connection and wraps connect-stage failures as SinkConnectionError."""
+        conn_ctx = self.engine.connect()
+        try:
+            conn = await conn_ctx.__aenter__()
+        except Exception as exc:
+            wrapped = wrap_connect_error(exc, self.engine)
+            if wrapped is not None:
+                raise wrapped from exc
+            raise
+        try:
+            yield conn
+        except BaseException as exc:
+            await conn_ctx.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+        else:
+            await conn_ctx.__aexit__(None, None, None)
+
     async def verify_or_bootstrap(self, mdb_path: str, catalog: list[Any] | None = None) -> NodeIdentity:
         """Verifies node fencing under pg_try_advisory_lock or bootstraps _mdb_rep on an empty DB."""
         fingerprint = compute_mdb_fingerprint(mdb_path, catalog)
         identity = load_or_create_local_identity(self.identity_path, self.node_label, fingerprint)
 
-        async with self.engine.connect() as conn:
+        async with self._open_connection() as conn:
             acquired = (
                 await conn.execute(
                     text("SELECT pg_try_advisory_lock(:lock_id)"),
@@ -331,7 +351,7 @@ class NodeFencingManager:
         fingerprint = compute_mdb_fingerprint(mdb_path, catalog)
         identity = load_or_create_local_identity(self.identity_path, self.node_label, fingerprint)
 
-        async with self.engine.connect() as guard_conn:
+        async with self._open_connection() as guard_conn:
             acquired = (
                 await guard_conn.execute(
                     text("SELECT pg_try_advisory_lock(:lock_id)"),
@@ -401,6 +421,6 @@ class NodeFencingManager:
         """Verifies fencing ownership and renews lease_expires_at."""
         fingerprint = compute_mdb_fingerprint(mdb_path)
         identity = load_or_create_local_identity(self.identity_path, self.node_label, fingerprint)
-        async with self.engine.connect() as conn:
+        async with self._open_connection() as conn:
             await self._verify_or_bootstrap_on_conn(conn, identity)
         return identity

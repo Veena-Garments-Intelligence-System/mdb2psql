@@ -3,6 +3,7 @@ import random
 import threading
 import time
 
+import asyncpg
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
@@ -10,6 +11,98 @@ from src.mdb_sync.config import settings
 from src.mdb_sync.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+_CONNECT_ASYNCPG_ERROR_TYPES = tuple(
+    t
+    for t in (
+        getattr(asyncpg, "ConnectionDoesNotExistError", None),
+        getattr(asyncpg, "PostgresConnectionError", None),
+        getattr(asyncpg, "CannotConnectNowError", None),
+        getattr(asyncpg, "ConnectionFailureError", None),
+    )
+    if t is not None
+)
+_CONNECT_ERROR_TYPES: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    OSError,
+    *_CONNECT_ASYNCPG_ERROR_TYPES,
+)
+
+
+class SinkConnectionError(Exception):
+    """Raised when opening a TCP/PostgreSQL connection fails before executing SQL."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        host: str = "unknown",
+        port: int | None = None,
+        error_type: str = "ConnectionError",
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.host = host
+        self.port = port
+        self.error_type = error_type
+        self.cause = cause
+
+
+def _root_connect_error(exc: BaseException) -> BaseException | None:
+    """Finds the underlying TCP/connection-stage exception in a SQLAlchemy/asyncpg chain."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _CONNECT_ERROR_TYPES):
+            return cur
+        orig = getattr(cur, "orig", None)
+        if isinstance(orig, BaseException):
+            cur = orig
+            continue
+        cur = cur.__cause__
+    return None
+
+
+def is_connect_stage_error(exc: BaseException) -> bool:
+    """Returns True when exc is a TCP/socket/asyncpg connection-stage failure."""
+    return isinstance(exc, SinkConnectionError) or _root_connect_error(exc) is not None
+
+
+def get_engine_endpoint(eng: AsyncEngine | None = None) -> tuple[str, int | None]:
+    """Extracts (host, port) from an AsyncEngine or falls back to configured URL."""
+    target = eng
+    if target is not None:
+        url = getattr(target, "url", None)
+        if url is not None:
+            host = getattr(url, "host", None) or "unknown"
+            port = getattr(url, "port", None)
+            return str(host), int(port) if port is not None else None
+    url = settings.postgres_sqlalchemy_url
+    return str(url.host or "unknown"), int(url.port) if url.port is not None else None
+
+
+def wrap_connect_error(exc: BaseException, eng: AsyncEngine | None = None) -> SinkConnectionError | None:
+    """Wraps a connect-stage exception into SinkConnectionError with endpoint metadata."""
+    if isinstance(exc, SinkConnectionError):
+        return exc
+    root = _root_connect_error(exc)
+    if root is None:
+        return None
+    host, port = get_engine_endpoint(eng)
+    error_type = type(root).__name__
+    detail = str(root).strip().splitlines()[0] if str(root).strip() else ""
+    endpoint = f"{host}:{port}" if port is not None else host
+    msg = f"Failed to connect to PostgreSQL at {endpoint} ({error_type}: {detail})" if detail else f"Failed to connect to PostgreSQL at {endpoint} ({error_type})"
+    wrapped = SinkConnectionError(
+        msg,
+        host=host,
+        port=port,
+        error_type=error_type,
+        cause=root,
+    )
+    wrapped.__cause__ = root
+    return wrapped
 
 
 def _build_engine() -> AsyncEngine:
@@ -77,12 +170,30 @@ async def recreate_db_engine() -> AsyncEngine:
 async def verify_connection(timeout: float | None = None) -> None:
     """Runs a quick bounded SELECT 1 health query against the active async pool."""
     probe_timeout = float(timeout if timeout is not None else settings.DB_CONNECT_TIMEOUT)
+    active_engine = get_engine()
+    connected = False
 
     async def _probe() -> None:
-        async with get_engine().connect() as conn:
-            await conn.execute(select(1))
+        nonlocal connected
+        try:
+            async with active_engine.connect() as conn:
+                connected = True
+                await conn.execute(select(1))
+        except Exception as exc:
+            if not connected:
+                wrapped = wrap_connect_error(exc, active_engine)
+                if wrapped is not None:
+                    raise wrapped from exc
+            raise
 
-    await asyncio.wait_for(_probe(), timeout=probe_timeout)
+    try:
+        await asyncio.wait_for(_probe(), timeout=probe_timeout)
+    except TimeoutError as exc:
+        if not connected:
+            wrapped = wrap_connect_error(exc, active_engine)
+            if wrapped is not None:
+                raise wrapped from exc
+        raise
 
 
 async def reset_pool_and_verify(timeout: float | None = None) -> AsyncEngine:
